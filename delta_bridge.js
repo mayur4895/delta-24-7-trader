@@ -1913,10 +1913,11 @@ function startServer() {
 
         <!-- Symbol Selector Pills -->
         <div class="symbol-tabs">
-            <button class="tab-btn active" onclick="selectSymbol('XAUUSD', this)">🪙 Gold (XAUUSD)</button>
-            <button class="tab-btn" onclick="selectSymbol('XRPUSD', this)">Ripple (XRPUSD)</button>
-            <button class="tab-btn" onclick="selectSymbol('BTCUSD', this)">Bitcoin (BTCUSD)</button>
-            <button class="tab-btn" onclick="selectSymbol('ETHUSD', this)">Ethereum (ETHUSD)</button>
+            <button class="tab-btn active" onclick="selectSymbol('PAXGUSD', this)">PAXGUSD (Gold Token)</button>
+            <button class="tab-btn" onclick="selectSymbol('SLVONUSD', this)">SLVONUSD (Silver Token)</button>
+            <button class="tab-btn" onclick="selectSymbol('XRPUSD', this)">XRPUSD (Ripple)</button>
+            <button class="tab-btn" onclick="selectSymbol('BTCUSD', this)">BTCUSD (Bitcoin)</button>
+            <button class="tab-btn" onclick="selectSymbol('ETHUSD', this)">ETHUSD (Ethereum)</button>
         </div>
 
         <!-- Setup Diagnostics Card -->
