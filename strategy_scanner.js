@@ -30,7 +30,7 @@ const {
 
 class StrategyScanner {
     constructor(options = {}) {
-        const rawSymbols = options.symbols || (options.symbol ? [options.symbol] : (process.env.SCAN_SYMBOLS ? process.env.SCAN_SYMBOLS.split(',') : ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD']));
+        const rawSymbols = options.symbols || (options.symbol ? [options.symbol] : (process.env.SCAN_SYMBOLS ? process.env.SCAN_SYMBOLS.split(',') : ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'SLVONUSD']));
         this.symbols = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s !== 'SOLUSD');
         this.symbol = this.symbols[0] || 'BTCUSD';
         this.intervalMs = options.intervalMs || 60 * 1000; // Check every 60s for new candle
@@ -71,7 +71,9 @@ class StrategyScanner {
     fetchDeltaCandles(symbol = this.symbol, resolution = '15', lookbackDays = 4) {
         return new Promise((resolve, reject) => {
             const symUpper = (symbol || '').toUpperCase();
-            const deltaSymbol = (symUpper === 'XAUUSD' || symUpper === 'GOLD' || symUpper === 'XAU') ? 'PAXGUSD' : symbol;
+            let deltaSymbol = symbol;
+            if (symUpper === 'XAUUSD' || symUpper === 'GOLD' || symUpper === 'XAU') deltaSymbol = 'PAXGUSD';
+            if (symUpper === 'XAGUSD' || symUpper === 'SILVER' || symUpper === 'SLV') deltaSymbol = 'SLVONUSD';
             const now = Math.floor(Date.now() / 1000);
             const from = now - (lookbackDays * 86400);
             const url = `https://api.india.delta.exchange/v2/chart/history?symbol=${deltaSymbol}&resolution=${resolution}&from=${from}&to=${now}`;

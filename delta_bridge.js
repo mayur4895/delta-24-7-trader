@@ -158,7 +158,11 @@ const productCache = {
     'PAXGUSD': 123006, // PAX Gold Token Perpetual
     'XAUTUSD': 131253, // Tether Gold Token Perpetual
     'GOLD': 123006,
-    'XAUUSD': 123006
+    'XAUUSD': 123006,
+    'SLVONUSD': 124058, // iShares Silver (XAG) Trust ONDO Token Perpetual
+    'XAGUSD': 124058,
+    'SILVER': 124058,
+    'SLV': 124058
 };
 
 // Contract multipliers
@@ -170,7 +174,11 @@ const contractMultipliers = {
     'PAXGUSD': 0.001, // 1 contract = 0.001 PAXG (~$3.55 notional)
     'XAUTUSD': 0.001, // 1 contract = 0.001 XAUT (~$3.55 notional)
     'GOLD': 0.001,
-    'XAUUSD': 0.001
+    'XAUUSD': 0.001,
+    'SLVONUSD': 0.1,  // 1 contract = 0.1 SLVON (~$3.98 notional)
+    'XAGUSD': 0.1,
+    'SILVER': 0.1,
+    'SLV': 0.1
 };
 
 function getContractMultiplier(symbol) {
@@ -193,11 +201,14 @@ const maxExchangeLeverage = {
     'XRPUSD': 50,
     'PAXGUSD': 50,
     'XAUUSD': 50,
-    'GOLD': 50
+    'GOLD': 50,
+    'SLVONUSD': 50,
+    'XAGUSD': 50,
+    'SILVER': 50
 };
 
 function calculateAdaptiveLeverage(notionalValue, accountBalance, requestedLeverage = 10, symbol = 'BTCUSD') {
-    const cleanSym = (symbol || 'BTCUSD').toUpperCase().replace('XAUUSD', 'PAXGUSD').replace('GOLD', 'PAXGUSD');
+    const cleanSym = (symbol || 'BTCUSD').toUpperCase().replace('XAUUSD', 'PAXGUSD').replace('GOLD', 'PAXGUSD').replace('XAGUSD', 'SLVONUSD').replace('SILVER', 'SLVONUSD');
     const exchangeLimit = maxExchangeLeverage[cleanSym] || 50;
 
     // Rule 1: If 1 lot can fit without exceeding 50x leverage, max leverage is strictly 50x
