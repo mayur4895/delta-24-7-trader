@@ -40,6 +40,7 @@ class StrategyScanner {
         this.logs = [];
         this.symbolStatuses = new Map();
         this.lastBarTimes = new Map();
+        this.alertedZones = new Map(); // key -> timestamp (strictly prevents multiple duplicate alerts)
         this.latestStatus = {
             running: false,
             symbols: this.symbols,
@@ -134,6 +135,34 @@ class StrategyScanner {
     }
 
     /**
+     * Classifies trade setup into Scalping, Intraday, or Swing based on risk percentage & expected hold time:
+     * - Scalping: Risk <= 0.60% (~15 to 45 min hold, RRR 1:2 to 1:3)
+     * - Intraday: Risk 0.60% to 1.80% (~2 to 8 hours hold, RRR 1:3)
+     * - Swing: Risk > 1.80% (~1 to 3 days hold, RRR 1:3 to 1:4)
+     */
+    classifyTrade(riskPct) {
+        if (riskPct <= 0.60) {
+            return {
+                category: '⚡ SCALPING',
+                duration: '~15 to 45 Minutes',
+                typicalRrr: '1:2 to 1:3'
+            };
+        } else if (riskPct <= 1.80) {
+            return {
+                category: '🎯 INTRADAY',
+                duration: '~2 to 8 Hours',
+                typicalRrr: '1:3'
+            };
+        } else {
+            return {
+                category: '🌊 SWING',
+                duration: '~1 to 3 Days',
+                typicalRrr: '1:3 to 1:4'
+            };
+        }
+    }
+
+    /**
      * Deep Market Setup Diagnostic for Any Crypto Asset
      */
     async analyzeMarket(targetSymbol = this.symbol) {
@@ -177,6 +206,7 @@ class StrategyScanner {
                 // Institutional Risk Guard: Discard zones where SL distance is oversized (> 2.0% or > 2.2x ATR)
                 if (riskPct <= 2.0 && risk <= atr * 2.2) {
                     const tp = parseFloat((entry + (risk * 3)).toFixed(4));
+                    const tradeClass = this.classifyTrade(riskPct);
 
                     detectedZones.push({
                         type: 'DEMAND',
@@ -188,6 +218,9 @@ class StrategyScanner {
                         tp: tp,
                         riskDist: parseFloat(risk.toFixed(4)),
                         rewardDist: parseFloat((risk * 3).toFixed(4)),
+                        riskPct: parseFloat(riskPct.toFixed(2)),
+                        tradeCategory: tradeClass.category,
+                        expectedDuration: tradeClass.duration,
                         time: base.time,
                         mitigated: false
                     });
@@ -204,6 +237,7 @@ class StrategyScanner {
                 // Institutional Risk Guard: Discard zones where SL distance is oversized (> 2.0% or > 2.2x ATR)
                 if (riskPct <= 2.0 && risk <= atr * 2.2) {
                     const tp = parseFloat((entry - (risk * 3)).toFixed(4));
+                    const tradeClass = this.classifyTrade(riskPct);
 
                     detectedZones.push({
                         type: 'SUPPLY',
@@ -215,6 +249,9 @@ class StrategyScanner {
                         tp: tp,
                         riskDist: parseFloat(risk.toFixed(4)),
                         rewardDist: parseFloat((risk * 3).toFixed(4)),
+                        riskPct: parseFloat(riskPct.toFixed(2)),
+                        tradeCategory: tradeClass.category,
+                        expectedDuration: tradeClass.duration,
                         time: base.time,
                         mitigated: false
                     });
@@ -303,10 +340,15 @@ class StrategyScanner {
                 tp: targetZone.tp,
                 riskDist: targetZone.riskDist,
                 rewardDist: targetZone.rewardDist,
+                riskPct: targetZone.riskPct,
+                tradeCategory: targetZone.tradeCategory || '🎯 INTRADAY',
+                expectedDuration: targetZone.expectedDuration || '~2 to 8 Hours',
                 rrr: '1:3',
                 distanceUsd: distUsd,
                 distancePct: distPct
             } : null,
+            tradeCategory: targetZone ? (targetZone.tradeCategory || '🎯 INTRADAY') : 'N/A',
+            expectedDuration: targetZone ? (targetZone.expectedDuration || '~2 to 8 Hours') : 'N/A',
             simpleExplanation: simpleExplanation,
             analysisTime: new Date().toISOString()
         };
@@ -386,25 +428,37 @@ class StrategyScanner {
             const isMarginIssue = (balance > 0 && reqMargin > balance);
 
             // Stage 3 WhatsApp Alert: Setup Retest Confirmed (With Margin Warning if balance insufficient)
-            try {
-                await sendWhatsAppTradeAlert({
-                    symbol: sym,
-                    side: analysis.targetZone.side,
-                    direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
-                    entry_price: analysis.candleClose,
-                    stop_loss: analysis.targetZone.sl,
-                    take_profit: analysis.targetZone.tp,
-                    rrr: '1:3',
-                    capital_risk_percent: '5.0%',
-                    is_margin_warning: isMarginIssue,
-                    required_margin: reqMargin,
-                    available_balance: balance,
-                    order_type: `Market (${effectiveLeverage}x Adaptive Leverage)`,
-                    order_id: isMarginIssue ? 'BLOCKED_MARGIN' : ('EXEC_' + Date.now().toString().slice(-6)),
-                    entry_time: new Date().toISOString()
-                });
-            } catch (waErr) {
-                console.error(`[Scanner - ${sym}] Stage 3 Retest Trigger Alert Error:`, waErr.message);
+            const zoneKey = `${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
+            const execAlertKey = `${zoneKey}_EXECUTED`;
+            const nowMs = Date.now();
+            const lastExec = this.alertedZones.get(execAlertKey);
+
+            if (!lastExec || (nowMs - lastExec) > (12 * 60 * 60 * 1000)) {
+                this.alertedZones.set(execAlertKey, nowMs);
+                try {
+                    await sendWhatsAppTradeAlert({
+                        symbol: sym,
+                        side: analysis.targetZone.side,
+                        direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
+                        tradeCategory: analysis.targetZone.tradeCategory,
+                        expectedDuration: analysis.targetZone.expectedDuration,
+                        trade_category: analysis.targetZone.tradeCategory,
+                        expected_duration: analysis.targetZone.expectedDuration,
+                        entry_price: analysis.candleClose,
+                        stop_loss: analysis.targetZone.sl,
+                        take_profit: analysis.targetZone.tp,
+                        rrr: '1:3',
+                        capital_risk_percent: '5.0%',
+                        is_margin_warning: isMarginIssue,
+                        required_margin: reqMargin,
+                        available_balance: balance,
+                        order_type: `Market (${effectiveLeverage}x Adaptive Leverage)`,
+                        order_id: isMarginIssue ? 'BLOCKED_MARGIN' : ('EXEC_' + Date.now().toString().slice(-6)),
+                        entry_time: new Date().toISOString()
+                    });
+                } catch (waErr) {
+                    console.error(`[Scanner - ${sym}] Stage 3 Retest Trigger Alert Error:`, waErr.message);
+                }
             }
 
             if (!isMarginIssue) {
@@ -414,41 +468,71 @@ class StrategyScanner {
             }
         } else if (analysis.targetZone) {
             const dist = analysis.targetZone.distancePct;
-            if (isNewBar || Math.abs(dist) <= 1.0) {
-                this.logMessage(`[TARGET - ${sym}] ${analysis.targetZone.type}: $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | Distance: ${dist}%`);
+            if (isNewBar || (dist !== null && Math.abs(dist) <= 0.05)) {
+                this.logMessage(`[TARGET - ${sym}] [${analysis.targetZone.tradeCategory || '🎯 INTRADAY'}] ${analysis.targetZone.type}: $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | Distance: ${dist}%`);
             }
 
+            const zoneKey = `${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
+            const nowMs = Date.now();
+
             // Stage 2 vs Stage 1 Alert Routing:
-            if (dist !== null && dist !== undefined && Math.abs(dist) <= 1.0) {
-                try {
-                    await sendWhatsAppApproachingZoneAlert({
-                        symbol: sym,
-                        side: analysis.targetZone.side,
-                        direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
-                        entry: analysis.targetZone.entryLimit,
-                        sl: analysis.targetZone.sl,
-                        tp: analysis.targetZone.tp,
-                        livePrice: analysis.livePrice,
-                        distancePct: dist
-                    });
-                } catch (waErr) {
-                    console.error(`[Scanner - ${sym}] WhatsApp Approaching Alert Error:`, waErr.message);
+            // Stage 2: Actual reminder when price approaches within 0.05% of entry (Strictly once per zone)
+            if (dist !== null && dist !== undefined && Math.abs(dist) <= 0.05) {
+                const approachingKey = `${zoneKey}_APPROACHING`;
+                const lastAppr = this.alertedZones.get(approachingKey);
+                if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
+                    this.alertedZones.set(approachingKey, nowMs);
+                    try {
+                        await sendWhatsAppApproachingZoneAlert({
+                            symbol: sym,
+                            side: analysis.targetZone.side,
+                            direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
+                            tradeCategory: analysis.targetZone.tradeCategory,
+                            expectedDuration: analysis.targetZone.expectedDuration,
+                            trade_category: analysis.targetZone.tradeCategory,
+                            expected_duration: analysis.targetZone.expectedDuration,
+                            entry: analysis.targetZone.entryLimit,
+                            sl: analysis.targetZone.sl,
+                            tp: analysis.targetZone.tp,
+                            livePrice: analysis.livePrice,
+                            distancePct: dist
+                        });
+                    } catch (waErr) {
+                        console.error(`[Scanner - ${sym}] WhatsApp Approaching Alert Error:`, waErr.message);
+                    }
                 }
             } else {
-                // Stage 1: Setup Formed (Waiting for Pullback/Rally)
-                try {
-                    await sendWhatsAppSetupFormingAlert({
-                        symbol: sym,
-                        side: analysis.targetZone.side,
-                        direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
-                        entry: analysis.targetZone.entryLimit,
-                        sl: analysis.targetZone.sl,
-                        tp: analysis.targetZone.tp,
-                        livePrice: analysis.livePrice,
-                        distancePct: dist
-                    });
-                } catch (waErr) {
-                    console.error(`[Scanner - ${sym}] WhatsApp Setup Alert Error:`, waErr.message);
+                // Stage 1: Setup Formed (Waiting for Pullback/Rally - Strictly once per zone)
+                const formedKey = `${zoneKey}_FORMED`;
+                const lastFormed = this.alertedZones.get(formedKey);
+                if (!lastFormed || (nowMs - lastFormed) > (12 * 60 * 60 * 1000)) {
+                    this.alertedZones.set(formedKey, nowMs);
+                    try {
+                        await sendWhatsAppSetupFormingAlert({
+                            symbol: sym,
+                            side: analysis.targetZone.side,
+                            direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
+                            tradeCategory: analysis.targetZone.tradeCategory,
+                            expectedDuration: analysis.targetZone.expectedDuration,
+                            trade_category: analysis.targetZone.tradeCategory,
+                            expected_duration: analysis.targetZone.expectedDuration,
+                            entry: analysis.targetZone.entryLimit,
+                            sl: analysis.targetZone.sl,
+                            tp: analysis.targetZone.tp,
+                            livePrice: analysis.livePrice,
+                            distancePct: dist
+                        });
+                    } catch (waErr) {
+                        console.error(`[Scanner - ${sym}] WhatsApp Setup Alert Error:`, waErr.message);
+                    }
+                }
+            }
+
+            // Prune cache if it exceeds 150 entries to keep memory footprint minimal
+            if (this.alertedZones.size > 150) {
+                const cutoff = nowMs - (24 * 60 * 60 * 1000);
+                for (const [k, v] of this.alertedZones.entries()) {
+                    if (v < cutoff) this.alertedZones.delete(k);
                 }
             }
         }
@@ -473,7 +557,9 @@ class StrategyScanner {
             size: 1, // Auto-sized for margin safety
             leverage: customLeverage || 10,
             account_balance: balance,
-            order_type: 'market'
+            order_type: 'market',
+            trade_category: zone.tradeCategory || '🎯 INTRADAY',
+            expected_duration: zone.expectedDuration || '~2 to 8 Hours'
         };
 
         this.logMessage(`[DISPATCHING TO DELTA INDIA] ${zone.side} ${sym} @ $${entryPrice} (${customLeverage}x Leverage | SL: $${zone.sl} | TP: $${zone.tp})`);

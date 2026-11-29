@@ -689,6 +689,10 @@ async function handleTradeSignal(signalData) {
                     symbol: signalData.symbol || 'XRPUSD',
                     direction: (filterResult.trade_details.side === 'BUY' || signalData.side === 'BUY' || signalData.direction === 'LONG') ? 'LONG' : 'SHORT',
                     side: filterResult.trade_details.side,
+                    tradeCategory: signalData.trade_category || filterResult.trade_details.trade_category || '🎯 INTRADAY',
+                    expectedDuration: signalData.expected_duration || filterResult.trade_details.expected_duration || '~2 to 8 Hours',
+                    trade_category: signalData.trade_category || filterResult.trade_details.trade_category || '🎯 INTRADAY',
+                    expected_duration: signalData.expected_duration || filterResult.trade_details.expected_duration || '~2 to 8 Hours',
                     entry_price: filterResult.trade_details.entry_price,
                     stop_loss: filterResult.trade_details.stop_loss,
                     take_profit: filterResult.trade_details.take_profit,
@@ -1911,8 +1915,11 @@ function startServer() {
                     <span id="active-symbol-badge" style="color: #38bdf8;">Gold (XAUUSD)</span>
                     <span>Institutional Flow Diagnostic</span>
                 </div>
-                <div id="setup-status-badge" class="setup-badge" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; border: 1px solid #f59e0b;">
-                    ANALYZING MARKET...
+                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                    <span id="metric-category" class="setup-badge" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); display: none;">🎯 INTRADAY (~2-8h)</span>
+                    <div id="setup-status-badge" class="setup-badge" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; border: 1px solid #f59e0b;">
+                        ANALYZING MARKET...
+                    </div>
                 </div>
             </div>
 
@@ -2749,6 +2756,32 @@ function startServer() {
                 badge.style.background = 'rgba(148, 163, 184, 0.15)';
                 badge.style.borderColor = '#64748b';
                 badge.style.color = '#94a3b8';
+            }
+
+            // Display Trade Category Badge (Scalping, Intraday, Swing)
+            const catBadge = document.getElementById('metric-category');
+            if (catBadge) {
+                const category = (data.targetZone && data.targetZone.tradeCategory) || data.tradeCategory;
+                const duration = (data.targetZone && data.targetZone.expectedDuration) || data.expectedDuration;
+                if (category && category !== 'N/A') {
+                    catBadge.textContent = duration ? (category + ' (' + duration + ')') : category;
+                    catBadge.style.display = 'inline-block';
+                    if (category.includes('SCALPING')) {
+                        catBadge.style.background = 'rgba(234, 179, 8, 0.2)';
+                        catBadge.style.borderColor = '#eab308';
+                        catBadge.style.color = '#fde047';
+                    } else if (category.includes('SWING')) {
+                        catBadge.style.background = 'rgba(168, 85, 247, 0.2)';
+                        catBadge.style.borderColor = '#a855f7';
+                        catBadge.style.color = '#c084fc';
+                    } else {
+                        catBadge.style.background = 'rgba(56, 189, 248, 0.2)';
+                        catBadge.style.borderColor = '#38bdf8';
+                        catBadge.style.color = '#38bdf8';
+                    }
+                } else {
+                    catBadge.style.display = 'none';
+                }
             }
 
             if (data.targetZone) {

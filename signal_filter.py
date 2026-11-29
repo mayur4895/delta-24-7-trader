@@ -216,16 +216,29 @@ def process_signal(
         size=size
     )
 
+    risk_pct = (risk_dist / entry_price) * 100
+    trade_category = "🎯 INTRADAY"
+    expected_duration = "~2 to 8 Hours"
+    if risk_pct <= 0.60:
+        trade_category = "⚡ SCALPING"
+        expected_duration = "~15 to 45 Minutes"
+    elif risk_pct > 1.80:
+        trade_category = "🌊 SWING"
+        expected_duration = "~1 to 3 Days"
+
     trade_record = {
         "trade_number_today": trades_done + 1,
         "utc_date": today_utc,
         "symbol": symbol.upper(),
         "side": side.upper(),
+        "trade_category": trade_category,
+        "expected_duration": expected_duration,
         "order_type": order_type.upper(),
         "entry_price": entry_price,
         "stop_loss": stop_loss,
         "take_profit": final_tp,
         "risk_distance_1r": risk_dist,
+        "risk_percent": round(risk_pct, 2),
         "rrr": f"1:{rrr}",
         "size": size,
         "timestamp_utc": utc_now

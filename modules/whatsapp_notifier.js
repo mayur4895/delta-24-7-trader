@@ -129,6 +129,9 @@ function formatSetupFormingMessage(setup) {
     const directionEmoji = isLong ? '🟢 LONG (Demand Setup)' : '🔴 SHORT (Supply Setup)';
     const directionPlain = isLong ? 'LONG' : 'SHORT';
 
+    const tradeCategory = setup.tradeCategory || setup.trade_category || '🎯 INTRADAY';
+    const expectedDuration = setup.expectedDuration || setup.expected_duration || '~2 to 8 Hours';
+
     const entry = setup.entry_price || setup.entryLimit || setup.entry || 'N/A';
     const sl = setup.stop_loss || setup.sl || 'N/A';
     const tp = setup.take_profit || setup.tp || 'N/A';
@@ -152,6 +155,8 @@ function formatSetupFormingMessage(setup) {
 `🟡 *Delta Setup Alert: Setup Formed*
 
 • Asset: *${symbol}*
+• Trade Category: *${tradeCategory}*
+• Expected Duration: *${expectedDuration}*
 • Direction: *${directionEmoji}*
 • Status: *${statusText}*
 • Planned Entry: *$${entry}*
@@ -164,6 +169,8 @@ function formatSetupFormingMessage(setup) {
     return {
         text: message,
         symbol,
+        tradeCategory,
+        expectedDuration,
         direction: directionPlain,
         directionEmoji,
         entry,
@@ -185,6 +192,9 @@ function formatApproachingZoneMessage(setup) {
     const directionEmoji = isLong ? '🟢 LONG (Demand Retest)' : '🔴 SHORT (Supply Retest)';
     const directionPlain = isLong ? 'LONG' : 'SHORT';
 
+    const tradeCategory = setup.tradeCategory || setup.trade_category || '🎯 INTRADAY';
+    const expectedDuration = setup.expectedDuration || setup.expected_duration || '~2 to 8 Hours';
+
     const entry = setup.entry_price || setup.entryLimit || setup.entry || 'N/A';
     const sl = setup.stop_loss || setup.sl || 'N/A';
     const tp = setup.take_profit || setup.tp || 'N/A';
@@ -205,21 +215,24 @@ function formatApproachingZoneMessage(setup) {
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
-⏱️ *Warning: ~1-2 Minutes to Zone Tap*
 
 • Asset: *${symbol}*
+• Trade Category: *${tradeCategory}*
+• Expected Duration: *${expectedDuration}*
 • Direction: *${directionEmoji}*
 • Planned Entry: *$${entry}*
 • Planned Stop Loss: *$${sl}*
 • Planned Take Profit: *$${tp}*
 • Target RRR: *1:3* (Range: 1:2 to 1:4)
 • Current Price: *$${currentPrice}* (*${distPct}% from entry*)
-• Action: *Price is within 1% of entry zone. Prepare for execution or place resting limit order.*
+• Action: *Price is within 0.05% of entry zone. Prepare for execution or place resting limit order.*
 • Alert Time: *${timeIst}*`;
 
     return {
         text: message,
         symbol,
+        tradeCategory,
+        expectedDuration,
         direction: directionPlain,
         directionEmoji,
         entry,
@@ -240,6 +253,9 @@ function formatTradeAlertMessage(trade) {
     const isLong = side === 'BUY' || side === 'LONG';
     const directionEmoji = isLong ? '🟢 LONG' : '🔴 SHORT';
     const directionPlain = isLong ? 'LONG' : 'SHORT';
+
+    const tradeCategory = trade.tradeCategory || trade.trade_category || '🎯 INTRADAY';
+    const expectedDuration = trade.expectedDuration || trade.expected_duration || '~2 to 8 Hours';
 
     const entry = trade.entry_price || trade.entryPrice || trade.entry || trade.price || 'N/A';
     const sl = trade.stop_loss || trade.stopLoss || trade.sl || 'N/A';
@@ -285,6 +301,8 @@ function formatTradeAlertMessage(trade) {
 `${header}
 
 • Asset: *${symbol}*
+• Trade Category: *${tradeCategory}*
+• Expected Duration: *${expectedDuration}*
 • Direction: *${directionEmoji}*
 • Entry: *$${entry}*
 • Stop Loss: *$${sl}*
@@ -297,6 +315,8 @@ ${statusLine}
     return {
         text: message,
         symbol,
+        tradeCategory,
+        expectedDuration,
         direction: directionPlain,
         directionEmoji,
         entry,
@@ -323,8 +343,8 @@ async function sendWhatsAppSetupFormingAlert(setupData) {
     const lastSent = sentSignatures.get(signature);
     const now = Date.now();
 
-    // Deduplicate: Don't re-send the same setup formed alert within 1 hour
-    if (lastSent && (now - lastSent) < (60 * 60 * 1000)) {
+    // Deduplicate: Don't re-send the same setup formed alert for 12 hours - strictly ONE alert per zone
+    if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
         return { skipped: true, reason: 'Setup formed alert already delivered' };
     }
     sentSignatures.set(signature, now);
@@ -344,7 +364,7 @@ async function sendWhatsAppSetupFormingAlert(setupData) {
 }
 
 /**
- * Send Stage 2 Alert: Approaching Entry Zone (1-2 Min Warning)
+ * Send Stage 2 Alert: Approaching Entry Zone (Price <= 0.05% from Entry)
  */
 async function sendWhatsAppApproachingZoneAlert(setupData) {
     const symbol = setupData.symbol || 'XRPUSD';
@@ -356,15 +376,15 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
     const lastSent = sentSignatures.get(signature);
     const now = Date.now();
 
-    // Deduplicate: Don't re-send approaching reminder within 30 minutes for the same zone
-    if (lastSent && (now - lastSent) < (30 * 60 * 1000)) {
-        return { skipped: true, reason: 'Approaching zone alert already delivered' };
+    // Deduplicate: Strictly ONE approaching reminder per zone (12h cooldown) - no multiple alerts
+    if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
+        return { skipped: true, reason: 'Approaching zone reminder already delivered' };
     }
     sentSignatures.set(signature, now);
 
     const formatted = formatApproachingZoneMessage(setupData);
     console.log(`\n[WhatsApp Notifier] ══════════════════════════════════════════`);
-    console.log(`[WhatsApp Notifier] ⚡ Stage 2 Alert: Approaching Zone (1-2 Min) on ${formatted.symbol}...`);
+    console.log(`[WhatsApp Notifier] ⚡ Stage 2 Reminder Alert: Price <= 0.05% from Entry on ${formatted.symbol}...`);
 
     const results = [];
     for (const r of DEFAULT_RECIPIENTS) {
@@ -390,8 +410,8 @@ async function sendWhatsAppTradeAlert(tradeData, config = {}) {
     const lastSent = sentSignatures.get(signature);
     const now = Date.now();
 
-    // Deduplicate duplicate triggers within 15 minutes
-    if (lastSent && (now - lastSent) < (15 * 60 * 1000)) {
+    // Deduplicate duplicate triggers within 12 hours - strictly ONE alert per execution
+    if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
         return { skipped: true, reason: 'Executed alert already delivered' };
     }
     sentSignatures.set(signature, now);

@@ -192,16 +192,30 @@ function processSignal({
         size
     );
 
+    const riskPct = (bracket.riskDist / entryPrice) * 100;
+    let tradeCategory = '🎯 INTRADAY';
+    let expectedDuration = '~2 to 8 Hours';
+    if (riskPct <= 0.60) {
+        tradeCategory = '⚡ SCALPING';
+        expectedDuration = '~15 to 45 Minutes';
+    } else if (riskPct > 1.80) {
+        tradeCategory = '🌊 SWING';
+        expectedDuration = '~1 to 3 Days';
+    }
+
     const tradeRecord = {
         trade_number_today: limitInfo.tradesDone + 1,
         utc_date: limitInfo.todayUtc,
         symbol: symbol.toUpperCase(),
         side: (side.toUpperCase() === 'BUY' || side.toUpperCase() === 'LONG') ? 'BUY' : 'SELL',
+        trade_category: tradeCategory,
+        expected_duration: expectedDuration,
         order_type: orderType.toUpperCase(),
         entry_price: entryPrice,
         stop_loss: stopLoss,
         take_profit: finalTp,
         risk_distance_1r: bracket.riskDist,
+        risk_percent: parseFloat(riskPct.toFixed(2)),
         rrr: `1:${finalRrr}`,
         size: Number(size),
         timestamp_utc: utcNow
