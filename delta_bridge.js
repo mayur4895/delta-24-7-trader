@@ -955,6 +955,19 @@ function startServer() {
             }, null, 2));
         }
 
+        // Outbound IP Discovery endpoint for Delta Exchange Whitelisting
+        if (req.method === 'GET' && cleanPath === '/api/outbound-ip') {
+            try {
+                const ipRes = await fetch('https://api.ipify.org?format=json');
+                const ipData = await ipRes.json();
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ outbound_ip: ipData.ip, timestamp: new Date().toISOString() }, null, 2));
+            } catch (e) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: e.message }));
+            }
+        }
+
         // 2FA Info Helper endpoint (Protected: Authorized Admin Only)
         if (req.method === 'GET' && cleanPath === '/api/auth/totp-hint') {
             if (!isAuthorized(req, config)) {
