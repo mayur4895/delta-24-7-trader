@@ -1500,9 +1500,16 @@ function startServer() {
         // Multi-Asset Setup Diagnostic Analyzer endpoint (Viewer & Admin)
         if (req.method === 'GET' && (cleanPath === '/api/analyze' || cleanPath.startsWith('/api/analyze/'))) {
             const targetSymbol = (cleanPath.replace('/api/analyze/', '').replace('/api/analyze', '') || urlObj.searchParams.get('symbol') || 'XRPUSD').toUpperCase();
+            const tfParam = (urlObj.searchParams.get('timeframe') || urlObj.searchParams.get('resolution') || '15').toLowerCase();
             if (activeScanner) {
                 try {
-                    const analysis = await activeScanner.analyzeMarket(targetSymbol);
+                    let analysis;
+                    if (tfParam === 'all' || tfParam === 'mtf') {
+                        analysis = await activeScanner.analyzeMultiTimeframe(targetSymbol);
+                    } else {
+                        const resCode = (tfParam === '4h' || tfParam === '240') ? '240' : ((tfParam === '1h' || tfParam === '60') ? '60' : '15');
+                        analysis = await activeScanner.analyzeMarket(targetSymbol, resCode);
+                    }
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     return res.end(JSON.stringify(analysis, null, 2));
                 } catch(e) {

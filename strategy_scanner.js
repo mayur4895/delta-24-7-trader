@@ -66,16 +66,18 @@ class StrategyScanner {
     }
 
     /**
-     * Fetch 15-minute historical candles from Delta Exchange India
+     * Fetch historical candles from Delta Exchange India
+     * resolutions: '15' (15m Scalping), '60' (1h Intraday), '240' (4h Swing)
      */
-    fetchDeltaCandles(symbol = this.symbol, resolution = '15', lookbackDays = 4) {
+    fetchDeltaCandles(symbol = this.symbol, resolution = '15', lookbackDays = null) {
         return new Promise((resolve, reject) => {
             const symUpper = (symbol || '').toUpperCase();
             let deltaSymbol = symbol;
             if (symUpper === 'XAUUSD' || symUpper === 'GOLD' || symUpper === 'XAU') deltaSymbol = 'PAXGUSD';
             if (symUpper === 'XAGUSD' || symUpper === 'SILVER' || symUpper === 'SLV') deltaSymbol = 'SLVONUSD';
             const now = Math.floor(Date.now() / 1000);
-            const from = now - (lookbackDays * 86400);
+            const days = lookbackDays || (resolution === '240' ? 30 : (resolution === '60' ? 14 : 4));
+            const from = now - (days * 86400);
             const url = `https://api.india.delta.exchange/v2/chart/history?symbol=${deltaSymbol}&resolution=${resolution}&from=${from}&to=${now}`;
 
             https.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, (res) => {
@@ -137,52 +139,65 @@ class StrategyScanner {
     }
 
     /**
-     * Classifies trade setup into Scalping, Intraday, or Swing based on risk percentage & expected hold time:
-     * - Scalping: Risk <= 0.60% (~15 to 45 min hold, RRR 1:2 to 1:3)
-     * - Intraday: Risk 0.60% to 1.80% (~2 to 8 hours hold, RRR 1:3)
-     * - Swing: Risk > 1.80% (~1 to 3 days hold, RRR 1:3 to 1:4)
+     * Classifies trade setup into Scalping, Intraday, or Swing based on risk percentage, hold time & timeframe:
+     * - Scalping: 15M chart / Risk <= 0.60% (~15 to 45 min hold, RRR 1:2 to 1:3)
+     * - Intraday: 1H chart / Risk 0.60% to 1.80% (~2 to 8 hours hold, RRR 1:3)
+     * - Swing: 4H chart / Risk > 1.80% (~1 to 3 days hold, RRR 1:3 to 1:4)
      */
-    classifyTrade(riskPct) {
-        if (riskPct <= 0.60) {
-            return {
-                category: '⚡ SCALPING',
-                duration: '~15 to 45 Minutes',
-                typicalRrr: '1:2 to 1:3'
-            };
-        } else if (riskPct <= 1.80) {
-            return {
-                category: '🎯 INTRADAY',
-                duration: '~2 to 8 Hours',
-                typicalRrr: '1:3'
-            };
-        } else {
+    classifyTrade(riskPct, resolution = '15') {
+        if (resolution === '240') {
             return {
                 category: '🌊 SWING',
                 duration: '~1 to 3 Days',
+                timeframe: '4H',
                 typicalRrr: '1:3 to 1:4'
             };
+        } else if (resolution === '60') {
+            return {
+                category: '🎯 INTRADAY',
+                duration: '~2 to 8 Hours',
+                timeframe: '1H',
+                typicalRrr: '1:3'
+            };
+        } else {
+            if (riskPct <= 0.60) {
+                return {
+                    category: '⚡ SCALPING',
+                    duration: '~15 to 45 Minutes',
+                    timeframe: '15M',
+                    typicalRrr: '1:2 to 1:3'
+                };
+            } else {
+                return {
+                    category: '🎯 INTRADAY',
+                    duration: '~1 to 3 Hours',
+                    timeframe: '15M',
+                    typicalRrr: '1:3'
+                };
+            }
         }
     }
 
     /**
-     * Deep Market Setup Diagnostic for Any Crypto Asset
+     * Deep Market Setup Diagnostic for Any Crypto Asset across 15M, 1H, or 4H
      */
-    async analyzeMarket(targetSymbol = this.symbol) {
-        const candles = await this.fetchDeltaCandles(targetSymbol, '15', 4);
-        if (candles.length < 100) {
+    async analyzeMarket(targetSymbol = this.symbol, resolution = '15') {
+        const candles = await this.fetchDeltaCandles(targetSymbol, resolution);
+        if (candles.length < 50) {
             return {
                 symbol: targetSymbol,
                 error: 'INSUFFICIENT_DATA',
-                message: `Need at least 100 15M candles; received ${candles.length}`
+                message: `Need at least 50 ${resolution}M candles; received ${candles.length}`
             };
         }
 
         const closedIdx = candles.length - 2;
         const closedCandle = candles[closedIdx];
-        const currentPrice = candles[candles.length - 1].close;
+        const liveCandle = candles[candles.length - 1];
+        const currentPrice = liveCandle.close;
 
-        // 1. Calculate 4H 50 EMA on 15M candles (4H = 16 x 15M bars; period = 800)
-        const emaPeriod = Math.min(800, Math.floor(candles.length / 2));
+        // 1. Calculate 50 EMA on the active timeframe
+        const emaPeriod = Math.min(50, Math.floor(candles.length / 2));
         const emas = this.computeEMA(candles, emaPeriod);
         const atrs = this.computeATR(candles, 14);
 
@@ -192,6 +207,8 @@ class StrategyScanner {
 
         // 2. Identify Fresh Institutional Supply & Demand Zones
         const detectedZones = [];
+        const maxRiskPct = resolution === '240' ? 5.0 : (resolution === '60' ? 2.5 : 1.5);
+
         for (let i = 3; i <= closedIdx; i++) {
             const p1 = candles[i - 1]; // Displacement candle
             const base = candles[i - 2]; // Base candle
@@ -199,16 +216,16 @@ class StrategyScanner {
             const p1Body = Math.abs(p1.close - p1.open);
 
             // Demand Zone (Bullish base before explosive expansion)
-            if (p1.close > p1.open && p1Body >= atr * 1.6 && p1.close > base.high) {
+            if (p1.close > p1.open && p1Body >= atr * 1.5 && p1.close > base.high) {
                 const sl = parseFloat((base.low - (base.low * 0.0008)).toFixed(4));
                 const entry = parseFloat(Math.max(base.open, base.close).toFixed(4));
                 const risk = Math.abs(entry - sl);
                 const riskPct = (risk / entry) * 100;
 
-                // Institutional Risk Guard: Discard zones where SL distance is oversized (> 2.0% or > 2.2x ATR)
-                if (riskPct <= 2.0 && risk <= atr * 2.2) {
+                // Timeframe-adapted risk limit
+                if (riskPct <= maxRiskPct && risk <= atr * 2.5) {
                     const tp = parseFloat((entry + (risk * 3)).toFixed(4));
-                    const tradeClass = this.classifyTrade(riskPct);
+                    const tradeClass = this.classifyTrade(riskPct, resolution);
 
                     detectedZones.push({
                         type: 'DEMAND',
@@ -223,6 +240,7 @@ class StrategyScanner {
                         riskPct: parseFloat(riskPct.toFixed(2)),
                         tradeCategory: tradeClass.category,
                         expectedDuration: tradeClass.duration,
+                        timeframe: tradeClass.timeframe,
                         time: base.time,
                         mitigated: false
                     });
@@ -230,16 +248,16 @@ class StrategyScanner {
             }
 
             // Supply Zone (Bearish base before explosive plunge)
-            if (p1.open > p1.close && p1Body >= atr * 1.6 && p1.close < base.low) {
+            if (p1.open > p1.close && p1Body >= atr * 1.5 && p1.close < base.low) {
                 const sl = parseFloat((base.high + (base.high * 0.0008)).toFixed(4));
                 const entry = parseFloat(Math.min(base.open, base.close).toFixed(4));
                 const risk = Math.abs(sl - entry);
                 const riskPct = (risk / entry) * 100;
 
-                // Institutional Risk Guard: Discard zones where SL distance is oversized (> 2.0% or > 2.2x ATR)
-                if (riskPct <= 2.0 && risk <= atr * 2.2) {
+                // Timeframe-adapted risk limit
+                if (riskPct <= maxRiskPct && risk <= atr * 2.5) {
                     const tp = parseFloat((entry - (risk * 3)).toFixed(4));
-                    const tradeClass = this.classifyTrade(riskPct);
+                    const tradeClass = this.classifyTrade(riskPct, resolution);
 
                     detectedZones.push({
                         type: 'SUPPLY',
@@ -254,6 +272,7 @@ class StrategyScanner {
                         riskPct: parseFloat(riskPct.toFixed(2)),
                         tradeCategory: tradeClass.category,
                         expectedDuration: tradeClass.duration,
+                        timeframe: tradeClass.timeframe,
                         time: base.time,
                         mitigated: false
                     });
@@ -286,44 +305,126 @@ class StrategyScanner {
         let setupStatusLabel = '⚪ NO SETUP YET: CONSOLIDATING';
         let simpleExplanation = '';
 
+        const tfLabel = resolution === '240' ? '4H' : (resolution === '60' ? '1H' : '15M');
+
         if (isBullishTrend && freshDemand) {
             targetZone = freshDemand;
             distUsd = parseFloat(Math.abs(currentPrice - freshDemand.entryLimit).toFixed(4));
             distPct = parseFloat((((currentPrice - freshDemand.entryLimit) / currentPrice) * 100).toFixed(2));
 
-            const touchedDemand = (closedCandle.low <= freshDemand.top && closedCandle.close >= freshDemand.bottom);
+            // Retest: Candle close touch OR live bar low tapping the zone
+            const touchedDemand = (closedCandle.low <= freshDemand.top && closedCandle.close >= freshDemand.bottom) ||
+                                  (liveCandle.low <= freshDemand.top && currentPrice >= freshDemand.bottom);
             if (touchedDemand) {
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: RETEST CONFIRMED';
-                simpleExplanation = `Bullish trend confirmed (above 4H EMA $${currentEMA.toFixed(4)}). The 15M candle closed at $${closedCandle.close.toFixed(4)}, successfully tapping into the Demand Zone ($${freshDemand.entryLimit.toFixed(4)}). Setup is fully built for 1:3 RRR long.`;
+                simpleExplanation = `${tfLabel} Bullish trend confirmed (above EMA $${currentEMA.toFixed(2)}). Price touched Demand Zone ($${freshDemand.entryLimit.toFixed(2)}). 1:3 RRR long setup ready for execution.`;
             } else {
                 setupStatus = 'WAITING_FOR_RETEST';
                 setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR PULLBACK';
-                simpleExplanation = `Macro trend is BULLISH above 4H EMA ($${currentEMA.toFixed(4)}). Fresh institutional Demand Zone is at $${freshDemand.entryLimit.toFixed(4)} (SL: $${freshDemand.sl.toFixed(4)} | TP: $${freshDemand.tp.toFixed(4)}). Current price is $${currentPrice.toFixed(4)}, which is ${distPct}% ($${distUsd}) above the zone. Setup is NOT executed yet because price must pull back and test $${freshDemand.entryLimit.toFixed(4)} without closing below $${freshDemand.sl.toFixed(4)}. You can wait for the 24/7 background scanner, or place a resting Zone Limit Order directly on Delta Exchange.`;
+                simpleExplanation = `${tfLabel} Macro trend is BULLISH above EMA ($${currentEMA.toFixed(2)}). Fresh Demand Zone at $${freshDemand.entryLimit.toFixed(2)} (SL: $${freshDemand.sl.toFixed(2)} | TP: $${freshDemand.tp.toFixed(2)}). Current price is $${currentPrice.toFixed(2)}, which is ${distPct}% ($${distUsd}) above zone. Awaiting pullback or resting limit order fill.`;
             }
         } else if (!isBullishTrend && freshSupply) {
             targetZone = freshSupply;
             distUsd = parseFloat(Math.abs(freshSupply.entryLimit - currentPrice).toFixed(4));
             distPct = parseFloat((((freshSupply.entryLimit - currentPrice) / currentPrice) * 100).toFixed(2));
 
-            const touchedSupply = (closedCandle.high >= freshSupply.bottom && closedCandle.close <= freshSupply.top);
+            // Retest: Candle close touch OR live bar high tapping the zone
+            const touchedSupply = (closedCandle.high >= freshSupply.bottom && closedCandle.close <= freshSupply.top) ||
+                                  (liveCandle.high >= freshSupply.bottom && currentPrice <= freshSupply.top);
             if (touchedSupply) {
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: RETEST CONFIRMED';
-                simpleExplanation = `Bearish trend confirmed (below 4H EMA $${currentEMA.toFixed(4)}). The 15M candle closed at $${closedCandle.close.toFixed(4)}, successfully tapping into the Supply Zone ($${freshSupply.entryLimit.toFixed(4)}). Setup is fully built for 1:3 RRR short.`;
+                simpleExplanation = `${tfLabel} Bearish trend confirmed (below EMA $${currentEMA.toFixed(2)}). Price touched Supply Zone ($${freshSupply.entryLimit.toFixed(2)}). 1:3 RRR short setup ready for execution.`;
             } else {
                 setupStatus = 'WAITING_FOR_RETEST';
                 setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR RALLY';
-                simpleExplanation = `Macro trend is BEARISH below 4H EMA ($${currentEMA.toFixed(4)}). Fresh institutional Supply Zone is at $${freshSupply.entryLimit.toFixed(4)} (SL: $${freshSupply.sl.toFixed(4)} | TP: $${freshSupply.tp.toFixed(4)}). Current price is $${currentPrice.toFixed(4)}, which is ${distPct}% ($${distUsd}) below the zone. Setup is NOT executed yet because price must rally into $${freshSupply.entryLimit.toFixed(4)} without closing above $${freshSupply.sl.toFixed(4)}. You can wait for the 24/7 background scanner, or place a resting Zone Limit Order directly on Delta Exchange.`;
+                simpleExplanation = `${tfLabel} Macro trend is BEARISH below EMA ($${currentEMA.toFixed(2)}). Fresh Supply Zone at $${freshSupply.entryLimit.toFixed(2)} (SL: $${freshSupply.sl.toFixed(2)} | TP: $${freshSupply.tp.toFixed(2)}). Current price is $${currentPrice.toFixed(2)}, which is ${distPct}% ($${distUsd}) below zone. Awaiting rally or resting limit order fill.`;
             }
         } else {
             setupStatus = 'NO_DISPLACEMENT_ZONE';
             setupStatusLabel = '⚪ NO SETUP YET: CONSOLIDATING';
-            simpleExplanation = `Macro trend is ${isBullishTrend ? 'BULLISH' : 'BEARISH'} (4H EMA is at $${currentEMA.toFixed(4)}). However, no base candle with explosive displacement (>= 1.6x ATR) was formed in the recent lookback window. The market is consolidating without clear institutional displacement. Setup is NOT built yet.`;
+            simpleExplanation = `${tfLabel} Trend is ${isBullishTrend ? 'BULLISH' : 'BEARISH'} (EMA is at $${currentEMA.toFixed(2)}). Market is consolidating without fresh institutional displacement.`;
+        }
+
+        // 3. Momentum Continuation Breakout (Option A / Option C institutional trigger)
+        // If price hasn't pulled back to deep zone, but is breaking out with strong volume/ATR:
+        if (setupStatus !== 'READY_FOR_EXECUTION') {
+            let recentHigh = -Infinity;
+            let recentLow = Infinity;
+            const lookback = Math.min(10, closedIdx);
+            for (let k = closedIdx - lookback; k < closedIdx; k++) {
+                if (candles[k].high > recentHigh) recentHigh = candles[k].high;
+                if (candles[k].low < recentLow) recentLow = candles[k].low;
+            }
+
+            // Bullish Breakout
+            if (isBullishTrend && currentPrice >= recentHigh && closedCandle.close > closedCandle.open && (closedCandle.close - closedCandle.open) >= (currentATR * 0.7)) {
+                const momSl = parseFloat((currentPrice - (1.2 * currentATR)).toFixed(4));
+                const momRisk = currentPrice - momSl;
+                const momTp = parseFloat((currentPrice + (3 * momRisk)).toFixed(4));
+                const momRiskPct = parseFloat(((momRisk / currentPrice) * 100).toFixed(2));
+                const tradeClass = this.classifyTrade(momRiskPct, resolution);
+
+                targetZone = {
+                    type: 'MOMENTUM_BREAKOUT',
+                    side: 'BUY',
+                    top: currentPrice,
+                    bottom: momSl,
+                    sl: momSl,
+                    entryLimit: currentPrice,
+                    tp: momTp,
+                    riskDist: parseFloat(momRisk.toFixed(4)),
+                    rewardDist: parseFloat((momRisk * 3).toFixed(4)),
+                    riskPct: momRiskPct,
+                    tradeCategory: tradeClass.category,
+                    expectedDuration: tradeClass.duration,
+                    timeframe: tradeClass.timeframe,
+                    time: closedCandle.time,
+                    mitigated: false
+                };
+                distUsd = 0;
+                distPct = 0;
+                setupStatus = 'READY_FOR_EXECUTION';
+                setupStatusLabel = '🟢 SETUP READY: MOMENTUM BREAKOUT';
+                simpleExplanation = `${tfLabel} Bullish Momentum Breakout! Price ($${currentPrice.toFixed(2)}) broke above ${lookback}-bar high ($${recentHigh.toFixed(2)}) with strong ATR expansion. Trend continuation active.`;
+            } else if (!isBullishTrend && currentPrice <= recentLow && closedCandle.open > closedCandle.close && (closedCandle.open - closedCandle.close) >= (currentATR * 0.7)) {
+                // Bearish Breakdown
+                const momSl = parseFloat((currentPrice + (1.2 * currentATR)).toFixed(4));
+                const momRisk = momSl - currentPrice;
+                const momTp = parseFloat((currentPrice - (3 * momRisk)).toFixed(4));
+                const momRiskPct = parseFloat(((momRisk / currentPrice) * 100).toFixed(2));
+                const tradeClass = this.classifyTrade(momRiskPct, resolution);
+
+                targetZone = {
+                    type: 'MOMENTUM_BREAKDOWN',
+                    side: 'SELL',
+                    top: momSl,
+                    bottom: currentPrice,
+                    sl: momSl,
+                    entryLimit: currentPrice,
+                    tp: momTp,
+                    riskDist: parseFloat(momRisk.toFixed(4)),
+                    rewardDist: parseFloat((momRisk * 3).toFixed(4)),
+                    riskPct: momRiskPct,
+                    tradeCategory: tradeClass.category,
+                    expectedDuration: tradeClass.duration,
+                    timeframe: tradeClass.timeframe,
+                    time: closedCandle.time,
+                    mitigated: false
+                };
+                distUsd = 0;
+                distPct = 0;
+                setupStatus = 'READY_FOR_EXECUTION';
+                setupStatusLabel = '🟢 SETUP READY: MOMENTUM BREAKDOWN';
+                simpleExplanation = `${tfLabel} Bearish Momentum Breakdown! Price ($${currentPrice.toFixed(2)}) broke below ${lookback}-bar low ($${recentLow.toFixed(2)}) with strong ATR expansion. Trend continuation active.`;
+            }
         }
 
         return {
             symbol: targetSymbol,
+            timeframe: tfLabel,
+            resolution: resolution,
             livePrice: currentPrice,
             candleClose: closedCandle.close,
             candleTime: new Date(closedCandle.time).toISOString(),
@@ -331,7 +432,7 @@ class StrategyScanner {
             trendConfluence: isBullishTrend ? 'BUY_ONLY' : 'SELL_ONLY',
             ema4h: parseFloat(currentEMA.toFixed(4)),
             atr14: parseFloat(currentATR.toFixed(4)),
-            setupBuilt: setupStatus !== 'NO_DISPLACEMENT_ZONE',
+            setupBuilt: targetZone !== null,
             setupStatus: setupStatus,
             setupStatusLabel: setupStatusLabel,
             targetZone: targetZone ? {
@@ -343,17 +444,60 @@ class StrategyScanner {
                 riskDist: targetZone.riskDist,
                 rewardDist: targetZone.rewardDist,
                 riskPct: targetZone.riskPct,
-                tradeCategory: targetZone.tradeCategory || '🎯 INTRADAY',
-                expectedDuration: targetZone.expectedDuration || '~2 to 8 Hours',
+                tradeCategory: targetZone.tradeCategory || this.classifyTrade(0.5, resolution).category,
+                expectedDuration: targetZone.expectedDuration || this.classifyTrade(0.5, resolution).duration,
+                timeframe: targetZone.timeframe || tfLabel,
                 rrr: '1:3',
                 distanceUsd: distUsd,
                 distancePct: distPct
             } : null,
-            tradeCategory: targetZone ? (targetZone.tradeCategory || '🎯 INTRADAY') : 'N/A',
-            expectedDuration: targetZone ? (targetZone.expectedDuration || '~2 to 8 Hours') : 'N/A',
+            tradeCategory: targetZone ? (targetZone.tradeCategory || this.classifyTrade(0.5, resolution).category) : this.classifyTrade(0.5, resolution).category,
+            expectedDuration: targetZone ? (targetZone.expectedDuration || this.classifyTrade(0.5, resolution).duration) : this.classifyTrade(0.5, resolution).duration,
             simpleExplanation: simpleExplanation,
             analysisTime: new Date().toISOString()
         };
+    }
+
+    /**
+     * Parallel Multi-Timeframe Institutional Engine: 15M (Scalp), 1H (Intraday), 4H (Swing)
+     */
+    async analyzeMultiTimeframe(targetSymbol = this.symbol) {
+        try {
+            const [scalp15m, intraday1h, swing4h] = await Promise.all([
+                this.analyzeMarket(targetSymbol, '15'),
+                this.analyzeMarket(targetSymbol, '60'),
+                this.analyzeMarket(targetSymbol, '240')
+            ]);
+
+            // Prioritize: Any setup ready for execution, or whichever setup is closest to retest
+            let best = scalp15m;
+            if (intraday1h && intraday1h.setupStatus === 'READY_FOR_EXECUTION') {
+                best = intraday1h;
+            } else if (scalp15m && scalp15m.setupStatus === 'READY_FOR_EXECUTION') {
+                best = scalp15m;
+            } else if (swing4h && swing4h.setupStatus === 'READY_FOR_EXECUTION') {
+                best = swing4h;
+            } else if (intraday1h && intraday1h.targetZone && (!best.targetZone || Math.abs(intraday1h.targetZone.distancePct || 999) < Math.abs(best.targetZone.distancePct || 999))) {
+                best = intraday1h;
+            }
+
+            return {
+                symbol: targetSymbol,
+                livePrice: (scalp15m && scalp15m.livePrice) || (intraday1h && intraday1h.livePrice) || (swing4h && swing4h.livePrice),
+                trend: scalp15m ? scalp15m.trend : 'NEUTRAL',
+                scalp15m,
+                intraday1h,
+                swing4h,
+                bestSetup: best,
+                analysisTime: new Date().toISOString()
+            };
+        } catch(err) {
+            return {
+                symbol: targetSymbol,
+                error: 'MTF_ERROR',
+                message: err.message
+            };
+        }
     }
 
     /**
@@ -373,12 +517,18 @@ class StrategyScanner {
     }
 
     /**
-     * Scan and evaluate an individual asset for institutional setups & auto-execution
+     * Scan and evaluate an individual asset for institutional setups across MTF (15M, 1H, 4H) & auto-execution
      */
     async scanSingleSymbol(sym, timestampStr) {
-        const analysis = await this.analyzeMarket(sym);
-        if (analysis.error) {
-            this.logMessage(`[SCANNER - ${sym}] ${analysis.message}`);
+        const mtf = await this.analyzeMultiTimeframe(sym);
+        if (mtf.error) {
+            this.logMessage(`[SCANNER - ${sym}] ${mtf.message}`);
+            return;
+        }
+
+        const analysis = mtf.bestSetup || mtf.scalp15m;
+        if (!analysis || analysis.error) {
+            this.logMessage(`[SCANNER - ${sym}] ${analysis ? analysis.message : 'No data'}`);
             return;
         }
 
@@ -401,7 +551,11 @@ class StrategyScanner {
             targetZone: analysis.targetZone,
             distancePct: analysis.targetZone ? analysis.targetZone.distancePct : null,
             distanceUsd: analysis.targetZone ? analysis.targetZone.distanceUsd : null,
-            summary: analysis.simpleExplanation
+            summary: analysis.simpleExplanation,
+            scalp15m: mtf.scalp15m,
+            intraday1h: mtf.intraday1h,
+            swing4h: mtf.swing4h,
+            bestSetup: mtf.bestSetup
         };
         this.symbolStatuses.set(sym, statusObj);
 
@@ -410,8 +564,8 @@ class StrategyScanner {
             this.latestStatus = statusObj;
         }
 
-        if (isNewBar || analysis.setupStatus === 'READY_FOR_EXECUTION' || (analysis.targetZone && Math.abs(analysis.targetZone.distancePct) <= 1.0)) {
-            this.logMessage(`[SCAN - ${sym}] 15M: $${analysis.candleClose} | Live: $${analysis.livePrice} | Trend: ${analysis.trend === 'BULLISH' ? '🟢 BULLISH' : '🔴 BEARISH'}`);
+        if (isNewBar || analysis.setupStatus === 'READY_FOR_EXECUTION' || (analysis.targetZone && Math.abs(analysis.targetZone.distancePct || 999) <= 1.0)) {
+            this.logMessage(`[SCAN - ${sym}] [${analysis.timeframe || '15M'} ${analysis.tradeCategory || '⚡ SCALPING'}] Live: $${analysis.livePrice} | Close: $${analysis.candleClose} | Trend: ${analysis.trend === 'BULLISH' ? '🟢 BULLISH' : '🔴 BEARISH'}`);
         }
 
         if (analysis.setupStatus === 'READY_FOR_EXECUTION') {
