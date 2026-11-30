@@ -358,7 +358,40 @@ function fetchDeltaPositions(config) {
             res.on('end', () => {
                 try {
                     const parsed = JSON.parse(data);
-                    resolve({ success: true, positions: parsed.result || [] });
+                    const raw = Array.isArray(parsed.result) ? parsed.result : [];
+                    const normalized = raw
+                        .filter(p => parseFloat(p.size || 0) !== 0)
+                        .map(p => {
+                            const size = parseFloat(p.size || 0);
+                            const side = size > 0 ? 'BUY' : 'SELL';
+                            const entry = parseFloat(p.entry_price || 0);
+                            const mark = parseFloat(p.mark_price || entry);
+                            const uPnl = parseFloat(p.unrealized_pnl || 0);
+                            const sym = p.product_symbol || p.symbol || (p.product && p.product.symbol) || 'UNKNOWN';
+                            const liq = p.liquidation_price ? parseFloat(p.liquidation_price) : null;
+                            const lev = p.leverage ? parseInt(p.leverage) : 10;
+                            return {
+                                id: p.id || `pos_${sym}_${p.product_id || Date.now()}`,
+                                symbol: sym,
+                                product_symbol: sym,
+                                side: side,
+                                direction: side === 'BUY' ? 'LONG' : 'SHORT',
+                                size: Math.abs(size),
+                                rawSize: size,
+                                entryPrice: entry,
+                                entry_price: entry,
+                                markPrice: mark,
+                                mark_price: mark,
+                                liquidationPrice: liq,
+                                liquidation_price: liq,
+                                unrealizedPnlUsd: uPnl,
+                                unrealized_pnl: uPnl,
+                                unrealizedPnlInr: uPnl * 84.0,
+                                leverage: lev,
+                                margin: parseFloat(p.margin || 0)
+                            };
+                        });
+                    resolve({ success: true, positions: normalized });
                 } catch(e) {
                     resolve({ success: false, error: e.message, positions: [] });
                 }
