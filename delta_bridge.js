@@ -1707,7 +1707,7 @@ function startServer() {
         .setup-card { background: var(--bg-card); border: 1px solid var(--border-accent); border-radius: 12px; padding: 22px; margin-bottom: 24px; }
         .setup-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
         .setup-title { font-size: 16px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 8px; }
-        .setup-badge { padding: 4px 12px; border-radius: 6px; font-size: 12px; font-weight: 700; letter-spacing: 0.5px; }
+        .setup-badge { padding: 4px 12px; border-radius: 6px; font-size: 12px; font-weight: 700; letter-spacing: 0.5px; white-space: nowrap; }
 
         /* Price Gauge Ladder */
         .price-gauge { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 16px 0; }
