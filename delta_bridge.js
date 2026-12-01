@@ -2076,13 +2076,14 @@ function startServer() {
                         <th>Size</th>
                         <th>Entry Price</th>
                         <th>Mark Price</th>
+                        <th>SL / TP</th>
                         <th>Margin</th>
                         <th>Unrealized PnL</th>
                         <th>Liquidation</th>
                     </tr>
                 </thead>
                 <tbody id="positions-body">
-                    <tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No open positions active.</td></tr>
+                    <tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No open positions active.</td></tr>
                 </tbody>
             </table>
         </div>
@@ -2979,46 +2980,61 @@ function startServer() {
                     fetch('/api/orders', { headers: authHeaders() }).then(r => r.json())
                 ]);
 
-                // Render positions
+                // Render positions (matched with open SL/TP bracket orders)
                 const posBody = document.getElementById('positions-body');
+                const openOrdList = (ordRes && ordRes.orders) ? ordRes.orders : [];
                 if (posBody) {
                     if (posRes.positions && posRes.positions.length > 0) {
                         posBody.innerHTML = posRes.positions.map(p => {
-                            const sideColor = p.size > 0 ? '#10b981' : '#f43f5e';
-                            const sideLabel = p.size > 0 ? 'LONG' : 'SHORT';
-                            const pnlColor = parseFloat(p.unrealized_pnl) >= 0 ? '#10b981' : '#f43f5e';
+                            const sym = p.product_symbol || p.symbol;
+                            const rawSz = parseFloat(p.rawSize !== undefined ? p.rawSize : (p.size || 0));
+                            const sideColor = rawSz > 0 ? '#10b981' : '#f43f5e';
+                            const sideLabel = p.direction || (rawSz > 0 ? 'LONG' : 'SHORT');
+                            const uPnl = parseFloat(p.unrealizedPnlUsd !== undefined ? p.unrealizedPnlUsd : (p.unrealized_pnl || 0));
+                            const pnlColor = uPnl >= 0 ? '#10b981' : '#f43f5e';
+                            let sl = p.stopLoss || p.bracket_stop_loss_price || null;
+                            let tp = p.takeProfit || p.bracket_take_profit_price || null;
+                            openOrdList.filter(o => o.product_symbol === sym).forEach(o => {
+                                if (o.stop_order_type === 'stop_loss_order' && !sl) sl = o.stop_price || o.bracket_stop_loss_price;
+                                if (o.stop_order_type === 'take_profit_order' && !tp) tp = o.stop_price || o.bracket_take_profit_price;
+                                if (!sl && o.bracket_stop_loss_price) sl = o.bracket_stop_loss_price;
+                                if (!tp && o.bracket_take_profit_price) tp = o.bracket_take_profit_price;
+                            });
                             return '<tr>' +
-                                '<td><strong>' + (p.product_symbol || p.symbol) + '</strong></td>' +
+                                '<td><strong>' + sym + '</strong></td>' +
                                 '<td style="color: ' + sideColor + '">' + sideLabel + '</td>' +
-                                '<td>' + p.size + '</td>' +
-                                '<td>$' + p.entry_price + '</td>' +
-                                '<td>$' + p.mark_price + '</td>' +
+                                '<td>' + Math.abs(rawSz) + '</td>' +
+                                '<td>$' + (p.entryPrice || p.entry_price) + '</td>' +
+                                '<td>$' + (p.markPrice || p.mark_price) + '</td>' +
+                                '<td style="font-size: 11px;"><div style="color:#f43f5e;">SL: ' + (sl ? '$' + sl : '-') + '</div><div style="color:#10b981;">TP: ' + (tp ? '$' + tp : '-') + '</div></td>' +
                                 '<td>$' + p.margin + '</td>' +
-                                '<td style="color: ' + pnlColor + '">' + p.unrealized_pnl + '</td>' +
-                                '<td>$' + (p.liquidation_price || '-') + '</td>' +
+                                '<td style="color: ' + pnlColor + '">' + (uPnl >= 0 ? '+' : '') + uPnl.toFixed(4) + '</td>' +
+                                '<td>$' + (p.liquidationPrice || p.liquidation_price || '-') + '</td>' +
                             '</tr>';
                         }).join('');
                     } else {
-                        posBody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted);">No open positions active.</td></tr>';
+                        posBody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: var(--text-muted);">No open positions active.</td></tr>';
                     }
                 }
 
                 // Render orders
                 const ordBody = document.getElementById('orders-body');
                 if (ordBody) {
-                    if (ordRes.orders && ordRes.orders.length > 0) {
-                        ordBody.innerHTML = ordRes.orders.map(o => {
+                    if (openOrdList.length > 0) {
+                        ordBody.innerHTML = openOrdList.map(o => {
                             const sideColor = o.side === 'buy' ? '#10b981' : '#f43f5e';
                             const timeStr = o.created_at ? o.created_at.slice(11, 19) : '-';
+                            const ordSl = o.stop_order_type === 'stop_loss_order' ? o.stop_price : o.bracket_stop_loss_price;
+                            const ordTp = o.stop_order_type === 'take_profit_order' ? o.stop_price : o.bracket_take_profit_price;
                             return '<tr>' +
                                 '<td>' + timeStr + '</td>' +
                                 '<td><strong>' + o.product_symbol + '</strong></td>' +
-                                '<td>' + o.order_type + '</td>' +
+                                '<td>' + (o.stop_order_type || o.order_type) + '</td>' +
                                 '<td style="color: ' + sideColor + '">' + o.side.toUpperCase() + '</td>' +
                                 '<td>$' + (o.limit_price || o.stop_price || '-') + '</td>' +
                                 '<td>' + o.size + '</td>' +
-                                '<td>$' + (o.bracket_stop_loss_price || '-') + '</td>' +
-                                '<td>$' + (o.bracket_take_profit_price || '-') + '</td>' +
+                                '<td style="color:#f43f5e;">' + (ordSl ? '$' + ordSl : '-') + '</td>' +
+                                '<td style="color:#10b981;">' + (ordTp ? '$' + ordTp : '-') + '</td>' +
                                 '<td><button class="btn btn-danger" style="padding: 3px 8px; font-size: 11px;" onclick="cancelOrder(' + o.id + ', ' + (o.product_id || 0) + ')">Cancel</button></td>' +
                             '</tr>';
                         }).join('');
