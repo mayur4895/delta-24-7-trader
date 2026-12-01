@@ -937,8 +937,7 @@ function isAuthorized(req, config, requireAdmin = false) {
             activeSessions.delete(token); // Expired after 30 minutes!
             return false;
         }
-        // Sliding window: reset 30 minutes on active user interaction
-        session.expiresAt = Date.now() + (30 * 60 * 1000);
+        // Fixed session expiration (never resets on activity or page refresh)
         session.lastActive = Date.now();
 
         if (requireAdmin && session.role !== 'ADMIN') {
@@ -2186,15 +2185,14 @@ function startServer() {
             if (feedSec) feedSec.style.display = isAdmin ? 'block' : 'none';
         }
 
-        // 30-Minute Auto-Logout Countdown Timer (Visibly counts down every second)
+        // 30-Minute Auto-Logout Countdown Timer (Visibly counts down remaining fixed time across refreshes)
         function start30MinSessionTimer() {
             if (sessionTimer) clearInterval(sessionTimer);
 
-            // Synchronize with stored session expiry timestamp
             const now = Date.now();
             if (!sessionExpiry || sessionExpiry <= now) {
-                sessionExpiry = now + (30 * 60 * 1000);
-                localStorage.setItem('delta_session_expiry', String(sessionExpiry));
+                logout('Session expired after 30 minutes. Please re-authenticate.');
+                return;
             }
 
             updateSessionDisplay();
@@ -2227,10 +2225,14 @@ function startServer() {
         // Security Authentication Gate (Step 1: 2FA, then Step 2: Password)
         async function checkAuth() {
             const now = Date.now();
-            if (!sessionToken || (sessionExpiry > 0 && now > sessionExpiry)) {
-                const app = document.getElementById('terminal-app');
-                if (app) app.style.display = 'none';
-                showAuthStep1();
+            if (!sessionToken || !sessionExpiry || now > sessionExpiry) {
+                if (sessionToken || sessionExpiry) {
+                    logout('Session expired after 30 minutes. Please re-authenticate.');
+                } else {
+                    const app = document.getElementById('terminal-app');
+                    if (app) app.style.display = 'none';
+                    showAuthStep1();
+                }
             } else {
                 document.getElementById('auth-modal').style.display = 'none';
                 const app = document.getElementById('terminal-app');

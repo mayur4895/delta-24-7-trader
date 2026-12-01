@@ -242,6 +242,7 @@ class StrategyScanner {
                         expectedDuration: tradeClass.duration,
                         timeframe: tradeClass.timeframe,
                         time: base.time,
+                        createdIdx: i,
                         mitigated: false
                     });
                 }
@@ -274,23 +275,22 @@ class StrategyScanner {
                         expectedDuration: tradeClass.duration,
                         timeframe: tradeClass.timeframe,
                         time: base.time,
+                        createdIdx: i,
                         mitigated: false
                     });
                 }
             }
         }
 
-        // Check zone mitigation
+        // Check zone mitigation strictly AFTER zone formation candle
         for (let z = 0; z < detectedZones.length; z++) {
             const zone = detectedZones[z];
-            for (let k = closedIdx - 12; k < closedIdx; k++) {
-                if (k >= 0) {
-                    if (zone.type === 'DEMAND' && candles[k].low <= zone.top) {
-                        zone.mitigated = true;
-                    }
-                    if (zone.type === 'SUPPLY' && candles[k].high >= zone.bottom) {
-                        zone.mitigated = true;
-                    }
+            for (let k = zone.createdIdx + 1; k < closedIdx; k++) {
+                if (zone.type === 'DEMAND' && candles[k].low <= zone.top) {
+                    zone.mitigated = true;
+                }
+                if (zone.type === 'SUPPLY' && candles[k].high >= zone.bottom) {
+                    zone.mitigated = true;
                 }
             }
         }
@@ -358,21 +358,24 @@ class StrategyScanner {
                 if (candles[k].low < recentLow) recentLow = candles[k].low;
             }
 
-            // Bullish Breakout
+            // Bullish Breakout (Entry, SL, TP anchored to structural recentHigh — never drifts with live tick)
             if (isBullishTrend && currentPrice >= recentHigh && closedCandle.close > closedCandle.open && (closedCandle.close - closedCandle.open) >= (currentATR * 0.7)) {
-                const momSl = parseFloat((currentPrice - (1.2 * currentATR)).toFixed(4));
-                const momRisk = currentPrice - momSl;
-                const momTp = parseFloat((currentPrice + (3 * momRisk)).toFixed(4));
-                const momRiskPct = parseFloat(((momRisk / currentPrice) * 100).toFixed(2));
+                const fixedEntry = parseFloat(recentHigh.toFixed(4));
+                const momSl = parseFloat((fixedEntry - (1.2 * currentATR)).toFixed(4));
+                const momRisk = Math.abs(fixedEntry - momSl);
+                const momTp = parseFloat((fixedEntry + (3 * momRisk)).toFixed(4));
+                const momRiskPct = parseFloat(((momRisk / fixedEntry) * 100).toFixed(2));
                 const tradeClass = this.classifyTrade(momRiskPct, resolution);
+                distUsd = parseFloat(Math.abs(currentPrice - fixedEntry).toFixed(4));
+                distPct = parseFloat((((currentPrice - fixedEntry) / currentPrice) * 100).toFixed(2));
 
                 targetZone = {
                     type: 'MOMENTUM_BREAKOUT',
                     side: 'BUY',
-                    top: currentPrice,
+                    top: fixedEntry,
                     bottom: momSl,
                     sl: momSl,
-                    entryLimit: currentPrice,
+                    entryLimit: fixedEntry,
                     tp: momTp,
                     riskDist: parseFloat(momRisk.toFixed(4)),
                     rewardDist: parseFloat((momRisk * 3).toFixed(4)),
@@ -383,26 +386,27 @@ class StrategyScanner {
                     time: closedCandle.time,
                     mitigated: false
                 };
-                distUsd = 0;
-                distPct = 0;
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: MOMENTUM BREAKOUT';
-                simpleExplanation = `${tfLabel} Bullish Momentum Breakout! Price ($${currentPrice.toFixed(2)}) broke above ${lookback}-bar high ($${recentHigh.toFixed(2)}) with strong ATR expansion. Trend continuation active.`;
+                simpleExplanation = `${tfLabel} Bullish Momentum Breakout! Price ($${currentPrice.toFixed(2)}) broke above ${lookback}-bar level ($${fixedEntry.toFixed(2)}) with strong ATR expansion. Entry locked at $${fixedEntry.toFixed(2)}.`;
             } else if (!isBullishTrend && currentPrice <= recentLow && closedCandle.open > closedCandle.close && (closedCandle.open - closedCandle.close) >= (currentATR * 0.7)) {
-                // Bearish Breakdown
-                const momSl = parseFloat((currentPrice + (1.2 * currentATR)).toFixed(4));
-                const momRisk = momSl - currentPrice;
-                const momTp = parseFloat((currentPrice - (3 * momRisk)).toFixed(4));
-                const momRiskPct = parseFloat(((momRisk / currentPrice) * 100).toFixed(2));
+                // Bearish Breakdown (Entry, SL, TP anchored to structural recentLow — never drifts with live tick)
+                const fixedEntry = parseFloat(recentLow.toFixed(4));
+                const momSl = parseFloat((fixedEntry + (1.2 * currentATR)).toFixed(4));
+                const momRisk = Math.abs(momSl - fixedEntry);
+                const momTp = parseFloat((fixedEntry - (3 * momRisk)).toFixed(4));
+                const momRiskPct = parseFloat(((momRisk / fixedEntry) * 100).toFixed(2));
                 const tradeClass = this.classifyTrade(momRiskPct, resolution);
+                distUsd = parseFloat(Math.abs(fixedEntry - currentPrice).toFixed(4));
+                distPct = parseFloat((((fixedEntry - currentPrice) / currentPrice) * 100).toFixed(2));
 
                 targetZone = {
                     type: 'MOMENTUM_BREAKDOWN',
                     side: 'SELL',
                     top: momSl,
-                    bottom: currentPrice,
+                    bottom: fixedEntry,
                     sl: momSl,
-                    entryLimit: currentPrice,
+                    entryLimit: fixedEntry,
                     tp: momTp,
                     riskDist: parseFloat(momRisk.toFixed(4)),
                     rewardDist: parseFloat((momRisk * 3).toFixed(4)),
@@ -413,11 +417,9 @@ class StrategyScanner {
                     time: closedCandle.time,
                     mitigated: false
                 };
-                distUsd = 0;
-                distPct = 0;
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: MOMENTUM BREAKDOWN';
-                simpleExplanation = `${tfLabel} Bearish Momentum Breakdown! Price ($${currentPrice.toFixed(2)}) broke below ${lookback}-bar low ($${recentLow.toFixed(2)}) with strong ATR expansion. Trend continuation active.`;
+                simpleExplanation = `${tfLabel} Bearish Momentum Breakdown! Price ($${currentPrice.toFixed(2)}) broke below ${lookback}-bar level ($${fixedEntry.toFixed(2)}) with strong ATR expansion. Entry locked at $${fixedEntry.toFixed(2)}.`;
             }
         }
 
