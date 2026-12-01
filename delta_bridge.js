@@ -26,6 +26,8 @@ const {
     initWhatsApp,
     sendWhatsAppTradeAlert, 
     sendTestWhatsAppAlert, 
+    updateWhatsAppConfig,
+    resetWhatsAppConnection,
     getWhatsAppStatus,
     formatTradeAlertMessage, 
     DEFAULT_RECIPIENTS 
@@ -980,6 +982,9 @@ function startServer() {
                 status: 'HEALTHY',
                 uptime_seconds: Math.floor(process.uptime()),
                 scanner_active: activeScanner ? activeScanner.isRunning : false,
+                ws_connected: activeScanner ? activeScanner.wsConnected : false,
+                ws_last_tick_at: activeScanner ? activeScanner.wsLastTickAt : null,
+                execution_mode: 'REALTIME_WS_60S_CANDLES',
                 trades_today: limit.tradesDone,
                 max_trades: 'unlimited',
                 environment: config.delta.environment,
@@ -1481,6 +1486,39 @@ function startServer() {
             return;
         }
 
+        // WhatsApp Trigger & Recipient Config endpoint (Master Admin Only)
+        if (req.method === 'POST' && cleanPath === '/api/whatsapp/config') {
+            if (!isAuthorized(req, config, true)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'WhatsApp controls restricted to Master Admin.' }));
+            }
+            let body = '';
+            req.on('data', chunk => body += chunk);
+            req.on('end', () => {
+                try {
+                    const patch = JSON.parse(body || '{}');
+                    const updated = updateWhatsAppConfig(patch);
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true, ...updated }));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ error: e.message }));
+                }
+            });
+            return;
+        }
+
+        // WhatsApp Reconnect / Fresh QR endpoint (Master Admin Only)
+        if (req.method === 'POST' && cleanPath === '/api/whatsapp/reconnect') {
+            if (!isAuthorized(req, config, true)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'WhatsApp controls restricted to Master Admin.' }));
+            }
+            const resReset = await resetWhatsAppConnection();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify(resReset));
+        }
+
         // Security check for protected API routes
         if (cleanPath.startsWith('/api/') || cleanPath === '/webhook' || cleanPath === '/reset-counter') {
             if (!isAuthorized(req, config)) {
@@ -1520,13 +1558,62 @@ function startServer() {
                 res.writeHead(400, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: 'NO_SCANNER' }));
             }
-            if (activeScanner.isRunning) {
-                activeScanner.stop();
-            } else {
-                activeScanner.start();
+            let body = '';
+            req.on('data', chunk => body += chunk);
+            req.on('end', () => {
+                try {
+                    const parsed = body ? JSON.parse(body) : {};
+                    if (typeof parsed.enabled === 'boolean') {
+                        if (parsed.enabled && !activeScanner.isRunning) {
+                            activeScanner.start();
+                        } else if (!parsed.enabled && activeScanner.isRunning) {
+                            activeScanner.stop();
+                        }
+                    } else {
+                        if (activeScanner.isRunning) activeScanner.stop();
+                        else activeScanner.start();
+                    }
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({
+                        running: activeScanner.isRunning,
+                        wsConnected: activeScanner.wsConnected
+                    }));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ error: e.message }));
+                }
+            });
+            return;
+        }
+
+        // Scanner Risk & Execution Config Update endpoint (Master Admin Only)
+        if (req.method === 'POST' && cleanPath === '/api/scanner-config') {
+            if (!isAuthorized(req, config, true)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'Scanner configuration restricted to Master Admin.' }));
             }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ running: activeScanner.isRunning }));
+            let body = '';
+            req.on('data', chunk => body += chunk);
+            req.on('end', () => {
+                try {
+                    const patch = JSON.parse(body || '{}');
+                    const fileConf = fs.existsSync(CONFIG_FILE) ? JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8')) : {};
+                    fileConf.risk = fileConf.risk || {};
+                    if (patch.capitalRiskPercent !== undefined) {
+                        fileConf.risk.capital_risk_percent = Number(patch.capitalRiskPercent) || 5.0;
+                    }
+                    if (patch.maxLeverage !== undefined) {
+                        fileConf.risk.max_leverage_cap = Number(patch.maxLeverage) || 50;
+                    }
+                    fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileConf, null, 2));
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true, risk: fileConf.risk }));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ error: e.message }));
+                }
+            });
+            return;
         }
 
         // Multi-Asset Setup Diagnostic Analyzer endpoint (Viewer & Admin)

@@ -21,10 +21,58 @@ const path = require('path');
 const fs = require('fs');
 
 const AUTH_DIR = path.join(__dirname, '../auth_info_baileys');
+const SETTINGS_FILE = path.join(__dirname, '../whatsapp_settings.json');
 const DEFAULT_RECIPIENTS = [
-    { phone: '+918855964895', clean: '918855964895', name: 'Primary Admin' },
-    { phone: '+919022713613', clean: '919022713613', name: 'Secondary Admin' }
+    { phone: '+918855964895', clean: '918855964895', name: 'Primary Admin', enabled: true },
+    { phone: '+919022713613', clean: '919022713613', name: 'Secondary Admin', enabled: true }
 ];
+
+let triggerSettings = {
+    enabled: true,
+    stage1_setup_formed: true,
+    stage2_approaching: true,
+    stage3_execution: true
+};
+let activeRecipients = [...DEFAULT_RECIPIENTS];
+
+function loadWhatsAppSettings() {
+    try {
+        if (fs.existsSync(SETTINGS_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8'));
+            if (parsed.triggers) {
+                triggerSettings = { ...triggerSettings, ...parsed.triggers };
+            }
+            if (Array.isArray(parsed.recipients) && parsed.recipients.length > 0) {
+                activeRecipients = parsed.recipients.map(r => {
+                    const digits = String(r.phone || r.clean || '').replace(/\D/g, '');
+                    const clean = digits.length === 10 ? `91${digits}` : digits;
+                    return {
+                        phone: clean ? `+${clean}` : r.phone,
+                        clean,
+                        name: r.name || 'Trader Alert',
+                        enabled: r.enabled !== false
+                    };
+                }).filter(r => r.clean.length >= 10);
+            }
+        }
+    } catch (e) {
+        console.warn('[WhatsApp Settings] Load warning:', e.message);
+    }
+}
+
+function saveWhatsAppSettings() {
+    try {
+        fs.writeFileSync(SETTINGS_FILE, JSON.stringify({
+            triggers: triggerSettings,
+            recipients: activeRecipients,
+            updatedAt: new Date().toISOString()
+        }, null, 2));
+    } catch (e) {
+        console.warn('[WhatsApp Settings] Save warning:', e.message);
+    }
+}
+
+loadWhatsAppSettings();
 
 let waSocket = null;
 let latestQRDataUrl = null;
@@ -334,6 +382,9 @@ ${statusLine}
  * Send Stage 1 Alert: Setup Formed (Waiting for Retest)
  */
 async function sendWhatsAppSetupFormingAlert(setupData) {
+    if (!triggerSettings.enabled || !triggerSettings.stage1_setup_formed) {
+        return { skipped: true, reason: 'Stage 1 alert disabled in WhatsApp trigger settings' };
+    }
     const symbol = setupData.symbol || 'XRPUSD';
     const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
     const sl = setupData.stop_loss || setupData.sl || 'N/A';
@@ -354,7 +405,7 @@ async function sendWhatsAppSetupFormingAlert(setupData) {
     console.log(`[WhatsApp Notifier] 🟡 Stage 1 Alert: Setup Formed on ${formatted.symbol}...`);
 
     const results = [];
-    for (const r of DEFAULT_RECIPIENTS) {
+    for (const r of activeRecipients.filter(x => x.enabled !== false)) {
         const res = await sendOrQueueMessage(r, formatted.text, 'Stage 1 Setup Formed Alert');
         results.push(res);
     }
@@ -367,6 +418,9 @@ async function sendWhatsAppSetupFormingAlert(setupData) {
  * Send Stage 2 Alert: Approaching Entry Zone (Price <= 0.05% from Entry)
  */
 async function sendWhatsAppApproachingZoneAlert(setupData) {
+    if (!triggerSettings.enabled || !triggerSettings.stage2_approaching) {
+        return { skipped: true, reason: 'Stage 2 alert disabled in WhatsApp trigger settings' };
+    }
     const symbol = setupData.symbol || 'XRPUSD';
     const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
     const sl = setupData.stop_loss || setupData.sl || 'N/A';
@@ -387,7 +441,7 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
     console.log(`[WhatsApp Notifier] ⚡ Stage 2 Reminder Alert: Price <= 0.05% from Entry on ${formatted.symbol}...`);
 
     const results = [];
-    for (const r of DEFAULT_RECIPIENTS) {
+    for (const r of activeRecipients.filter(x => x.enabled !== false)) {
         const res = await sendOrQueueMessage(r, formatted.text, 'Stage 2 Approaching Zone Alert');
         results.push(res);
     }
@@ -400,27 +454,33 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
  * Send Stage 3 Alert: Trade Executed / Retest Confirmed
  */
 async function sendWhatsAppTradeAlert(tradeData, config = {}) {
+    const isTestAlert = Boolean(config && config.force);
+    if (!isTestAlert && (!triggerSettings.enabled || !triggerSettings.stage3_execution)) {
+        return { skipped: true, reason: 'Stage 3 alert disabled in WhatsApp trigger settings' };
+    }
     const formatted = formatTradeAlertMessage(tradeData);
     const symbol = tradeData.symbol || 'XRPUSD';
     const entry = tradeData.entry_price || tradeData.entryPrice || tradeData.entry || 'N/A';
     const sl = tradeData.stop_loss || tradeData.stopLoss || tradeData.sl || 'N/A';
     const side = (tradeData.direction || tradeData.side || 'BUY').toUpperCase();
 
-    const signature = `${symbol}_${side}_${entry}_${sl}_EXECUTED`;
-    const lastSent = sentSignatures.get(signature);
-    const now = Date.now();
+    if (!isTestAlert) {
+        const signature = `${symbol}_${side}_${entry}_${sl}_EXECUTED`;
+        const lastSent = sentSignatures.get(signature);
+        const now = Date.now();
 
-    // Deduplicate duplicate triggers within 12 hours - strictly ONE alert per execution
-    if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
-        return { skipped: true, reason: 'Executed alert already delivered' };
+        // Deduplicate duplicate triggers within 12 hours - strictly ONE alert per execution
+        if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
+            return { skipped: true, reason: 'Executed alert already delivered' };
+        }
+        sentSignatures.set(signature, now);
     }
-    sentSignatures.set(signature, now);
 
     console.log(`\n[WhatsApp Notifier] ══════════════════════════════════════════`);
     console.log(`[WhatsApp Notifier] 🔔 Stage 3 Alert: Trade Retest Confirmed for ${formatted.symbol}...`);
 
     const results = [];
-    for (const r of DEFAULT_RECIPIENTS) {
+    for (const r of activeRecipients.filter(x => x.enabled !== false)) {
         const res = await sendOrQueueMessage(r, formatted.text, 'Stage 3 Trade Executed Alert');
         results.push(res);
     }
@@ -428,6 +488,7 @@ async function sendWhatsAppTradeAlert(tradeData, config = {}) {
     const logEntry = {
         id: 'wa_' + Date.now(),
         timestamp: new Date().toISOString(),
+        type: isTestAlert ? 'TEST_ALERT' : 'EXECUTION',
         trade: formatted,
         results: results
     };
@@ -541,7 +602,57 @@ async function sendTestWhatsAppAlert(customSymbol = 'PAXGUSD') {
         order_type: 'Market'
     };
 
-    return await sendWhatsAppTradeAlert(testTrade);
+    return await sendWhatsAppTradeAlert(testTrade, { force: true });
+}
+
+function updateWhatsAppConfig(patch = {}) {
+    if (patch.triggers && typeof patch.triggers === 'object') {
+        triggerSettings = {
+            ...triggerSettings,
+            enabled: patch.triggers.enabled !== undefined ? Boolean(patch.triggers.enabled) : triggerSettings.enabled,
+            stage1_setup_formed: patch.triggers.stage1_setup_formed !== undefined ? Boolean(patch.triggers.stage1_setup_formed) : triggerSettings.stage1_setup_formed,
+            stage2_approaching: patch.triggers.stage2_approaching !== undefined ? Boolean(patch.triggers.stage2_approaching) : triggerSettings.stage2_approaching,
+            stage3_execution: patch.triggers.stage3_execution !== undefined ? Boolean(patch.triggers.stage3_execution) : triggerSettings.stage3_execution,
+        };
+    }
+    if (Array.isArray(patch.recipients)) {
+        const normalized = patch.recipients.map(r => {
+            const digits = String(r.phone || r.clean || '').replace(/\D/g, '');
+            const clean = digits.length === 10 ? `91${digits}` : digits;
+            return {
+                phone: clean ? `+${clean}` : r.phone,
+                clean,
+                name: String(r.name || 'Trader Alert').slice(0, 40),
+                enabled: r.enabled !== false
+            };
+        }).filter(r => r.clean.length >= 10);
+        if (normalized.length > 0) {
+            activeRecipients = normalized;
+        }
+    }
+    saveWhatsAppSettings();
+    return getWhatsAppStatus();
+}
+
+async function resetWhatsAppConnection() {
+    try {
+        if (waSocket) {
+            try { waSocket.end(undefined); } catch (_) {}
+            waSocket = null;
+        }
+        isConnected = false;
+        latestQRDataUrl = null;
+        latestRawQR = null;
+        connectedUser = null;
+        connectionStatusText = 'Generating fresh QR code...';
+        try {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        } catch (_) {}
+        setTimeout(initWhatsApp, 500);
+        return { success: true, message: 'WhatsApp session reset. QR code will appear in a few seconds.' };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
 }
 
 function getWhatsAppStatus() {
@@ -550,8 +661,9 @@ function getWhatsAppStatus() {
         connected_user: connectedUser,
         status_text: connectionStatusText,
         qr_code: latestQRDataUrl,
-        recipients: DEFAULT_RECIPIENTS,
-        recent_alerts: alertHistory.slice(0, 5),
+        recipients: activeRecipients,
+        triggers: triggerSettings,
+        recent_alerts: alertHistory.slice(0, 10),
         queued_count: outboundQueue.length
     };
 }
@@ -562,6 +674,8 @@ module.exports = {
     sendWhatsAppSetupFormingAlert,
     sendWhatsAppApproachingZoneAlert,
     sendTestWhatsAppAlert,
+    updateWhatsAppConfig,
+    resetWhatsAppConnection,
     getWhatsAppStatus,
     flushOutboundQueue,
     formatTradeAlertMessage,

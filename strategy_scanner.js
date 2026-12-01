@@ -13,6 +13,7 @@
 const https = require('https');
 const path = require('path');
 const fs = require('fs');
+const WebSocket = require('ws');
 
 const { 
     handleTradeSignal, 
@@ -41,8 +42,18 @@ class StrategyScanner {
         this.symbolStatuses = new Map();
         this.lastBarTimes = new Map();
         this.alertedZones = new Map(); // key -> timestamp (strictly prevents multiple duplicate alerts)
+        this.executedZones = new Map(); // key -> timestamp (prevents double order firing across WS ticks)
+        this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
+        this.livePrices = new Map(); // symbol -> latest real-time WebSocket price
+        this.ws = null;
+        this.wsConnected = false;
+        this.wsLastTickAt = null;
+        this.wsReconnectTimer = null;
+        this.wsPingTimer = null;
         this.latestStatus = {
             running: false,
+            wsConnected: false,
+            executionMode: 'REALTIME_WS_60S_CANDLES',
             symbols: this.symbols,
             symbol: this.symbol,
             lastScanTime: null,
@@ -194,7 +205,8 @@ class StrategyScanner {
         const closedIdx = candles.length - 2;
         const closedCandle = candles[closedIdx];
         const liveCandle = candles[candles.length - 1];
-        const currentPrice = liveCandle.close;
+        const wsTickPrice = this.livePrices ? this.livePrices.get(targetSymbol.toUpperCase()) : null;
+        const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : liveCandle.close;
 
         // 1. Calculate 50 EMA on the active timeframe
         const emaPeriod = Math.min(50, Math.floor(candles.length / 2));
@@ -349,17 +361,19 @@ class StrategyScanner {
 
         // 3. Momentum Continuation Breakout (Option A / Option C institutional trigger)
         // If price hasn't pulled back to deep zone, but is breaking out with strong volume/ATR:
-        if (setupStatus !== 'READY_FOR_EXECUTION') {
-            let recentHigh = -Infinity;
-            let recentLow = Infinity;
-            const lookback = Math.min(10, closedIdx);
-            for (let k = closedIdx - lookback; k < closedIdx; k++) {
-                if (candles[k].high > recentHigh) recentHigh = candles[k].high;
-                if (candles[k].low < recentLow) recentLow = candles[k].low;
-            }
+        let recentHigh = -Infinity;
+        let recentLow = Infinity;
+        const lookback = Math.min(10, closedIdx);
+        for (let k = closedIdx - lookback; k < closedIdx; k++) {
+            if (candles[k].high > recentHigh) recentHigh = candles[k].high;
+            if (candles[k].low < recentLow) recentLow = candles[k].low;
+        }
+        const bullImpulseCandle = closedCandle.close > closedCandle.open && (closedCandle.close - closedCandle.open) >= (currentATR * 0.7);
+        const bearImpulseCandle = closedCandle.open > closedCandle.close && (closedCandle.open - closedCandle.close) >= (currentATR * 0.7);
 
+        if (setupStatus !== 'READY_FOR_EXECUTION') {
             // Bullish Breakout (Entry, SL, TP anchored to structural recentHigh — never drifts with live tick)
-            if (isBullishTrend && currentPrice >= recentHigh && closedCandle.close > closedCandle.open && (closedCandle.close - closedCandle.open) >= (currentATR * 0.7)) {
+            if (isBullishTrend && currentPrice >= recentHigh && bullImpulseCandle) {
                 const fixedEntry = parseFloat(recentHigh.toFixed(4));
                 const momSl = parseFloat((fixedEntry - (1.2 * currentATR)).toFixed(4));
                 const momRisk = Math.abs(fixedEntry - momSl);
@@ -389,7 +403,7 @@ class StrategyScanner {
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: MOMENTUM BREAKOUT';
                 simpleExplanation = `${tfLabel} Bullish Momentum Breakout! Price ($${currentPrice.toFixed(2)}) broke above ${lookback}-bar level ($${fixedEntry.toFixed(2)}) with strong ATR expansion. Entry locked at $${fixedEntry.toFixed(2)}.`;
-            } else if (!isBullishTrend && currentPrice <= recentLow && closedCandle.open > closedCandle.close && (closedCandle.open - closedCandle.close) >= (currentATR * 0.7)) {
+            } else if (!isBullishTrend && currentPrice <= recentLow && bearImpulseCandle) {
                 // Bearish Breakdown (Entry, SL, TP anchored to structural recentLow — never drifts with live tick)
                 const fixedEntry = parseFloat(recentLow.toFixed(4));
                 const momSl = parseFloat((fixedEntry + (1.2 * currentATR)).toFixed(4));
@@ -440,6 +454,8 @@ class StrategyScanner {
             targetZone: targetZone ? {
                 type: targetZone.type,
                 side: targetZone.side,
+                top: targetZone.top,
+                bottom: targetZone.bottom,
                 entryLimit: targetZone.entryLimit,
                 sl: targetZone.sl,
                 tp: targetZone.tp,
@@ -453,6 +469,14 @@ class StrategyScanner {
                 distanceUsd: distUsd,
                 distancePct: distPct
             } : null,
+            momentumWatch: {
+                recentHigh: Number.isFinite(recentHigh) ? parseFloat(recentHigh.toFixed(4)) : null,
+                recentLow: Number.isFinite(recentLow) ? parseFloat(recentLow.toFixed(4)) : null,
+                bullImpulseCandle,
+                bearImpulseCandle,
+                isBullishTrend,
+                atr14: parseFloat(currentATR.toFixed(4))
+            },
             tradeCategory: targetZone ? (targetZone.tradeCategory || this.classifyTrade(0.5, resolution).category) : this.classifyTrade(0.5, resolution).category,
             expectedDuration: targetZone ? (targetZone.expectedDuration || this.classifyTrade(0.5, resolution).duration) : this.classifyTrade(0.5, resolution).duration,
             simpleExplanation: simpleExplanation,
@@ -570,60 +594,8 @@ class StrategyScanner {
             this.logMessage(`[SCAN - ${sym}] [${analysis.timeframe || '15M'} ${analysis.tradeCategory || '⚡ SCALPING'}] Live: $${analysis.livePrice} | Close: $${analysis.candleClose} | Trend: ${analysis.trend === 'BULLISH' ? '🟢 BULLISH' : '🔴 BEARISH'}`);
         }
 
-        if (analysis.setupStatus === 'READY_FOR_EXECUTION') {
-            this.logMessage(`🔥 [SIGNAL TRIGGERED - ${sym}] Retest confirmed at ${analysis.targetZone.type} $${analysis.targetZone.entryLimit}! Checking margin & executing...`);
-            
-            // Check live wallet balance and calculate required margin
-            const config = loadConfig();
-            const balRes = await fetchDeltaBalance(config);
-            const balance = balRes.success ? balRes.available_balance : 0.60;
-            const multiplier = getContractMultiplier(sym);
-            const notional = analysis.candleClose * multiplier;
-            
-            // Calculate dynamic adaptive leverage: max 50x if 1 lot fits, or up to 100x if higher leverage is needed & present (e.g. BTC)
-            const effectiveLeverage = calculateAdaptiveLeverage(notional, balance, 10, sym);
-            const reqMargin = notional / effectiveLeverage;
-            const isMarginIssue = (balance > 0 && reqMargin > balance);
-
-            // Stage 3 WhatsApp Alert: Setup Retest Confirmed (With Margin Warning if balance insufficient)
-            const zoneKey = `${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
-            const execAlertKey = `${zoneKey}_EXECUTED`;
-            const nowMs = Date.now();
-            const lastExec = this.alertedZones.get(execAlertKey);
-
-            if (!lastExec || (nowMs - lastExec) > (12 * 60 * 60 * 1000)) {
-                this.alertedZones.set(execAlertKey, nowMs);
-                try {
-                    await sendWhatsAppTradeAlert({
-                        symbol: sym,
-                        side: analysis.targetZone.side,
-                        direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
-                        tradeCategory: analysis.targetZone.tradeCategory,
-                        expectedDuration: analysis.targetZone.expectedDuration,
-                        trade_category: analysis.targetZone.tradeCategory,
-                        expected_duration: analysis.targetZone.expectedDuration,
-                        entry_price: analysis.candleClose,
-                        stop_loss: analysis.targetZone.sl,
-                        take_profit: analysis.targetZone.tp,
-                        rrr: '1:3',
-                        capital_risk_percent: '5.0%',
-                        is_margin_warning: isMarginIssue,
-                        required_margin: reqMargin,
-                        available_balance: balance,
-                        order_type: `Market (${effectiveLeverage}x Adaptive Leverage)`,
-                        order_id: isMarginIssue ? 'BLOCKED_MARGIN' : ('EXEC_' + Date.now().toString().slice(-6)),
-                        entry_time: new Date().toISOString()
-                    });
-                } catch (waErr) {
-                    console.error(`[Scanner - ${sym}] Stage 3 Retest Trigger Alert Error:`, waErr.message);
-                }
-            }
-
-            if (!isMarginIssue) {
-                await this.executeStrategySignal(analysis.targetZone, analysis.candleClose, sym, effectiveLeverage);
-            } else {
-                this.logMessage(`⚠️ [MARGIN WARNING - ${sym}] Auto-execution skipped: Required margin ($${reqMargin.toFixed(2)} at ${effectiveLeverage}x) > Available balance ($${balance.toFixed(2)}). WhatsApp alert dispatched.`);
-            }
+        if (analysis.setupStatus === 'READY_FOR_EXECUTION' && analysis.targetZone) {
+            await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, '60S_CANDLE_SCAN');
         } else if (analysis.targetZone) {
             const dist = analysis.targetZone.distancePct;
             if (isNewBar || (dist !== null && Math.abs(dist) <= 0.05)) {
@@ -697,6 +669,323 @@ class StrategyScanner {
     }
 
     /**
+     * Unified execution & Stage-3 notification pipeline for both 60s candle scans and sub-second WS ticks
+     */
+    async processReadySignal(sym, zone, triggerPrice, triggerSource = 'WS_REALTIME_TICK') {
+        if (!zone || !this.isRunning) return;
+        const zoneKey = `${sym}_${zone.side}_${zone.entryLimit}_${zone.sl}`;
+        const nowMs = Date.now();
+        const prevExec = this.executedZones.get(zoneKey);
+
+        // Strict concurrency & cooldown deduplication (prevents duplicate trades on rapid ticks)
+        if (this.executingSymbols.has(sym) || (prevExec && (nowMs - prevExec) < (12 * 60 * 60 * 1000))) {
+            return;
+        }
+
+        this.executingSymbols.add(sym);
+        this.executedZones.set(zoneKey, nowMs);
+
+        try {
+            const config = loadConfig();
+            const customRiskPct = Number(config.risk?.capital_risk_percent || 5.0);
+            const maxLevCap = Number(config.risk?.max_leverage_cap || 50);
+
+            this.logMessage(`🔥 [${triggerSource} - ${sym}] Signal triggered (${zone.type} @ $${zone.entryLimit}, Live: $${triggerPrice})! Checking margin & executing...`);
+
+            const balRes = await fetchDeltaBalance(config);
+            const balance = balRes.success ? balRes.available_balance : 0.60;
+            const multiplier = getContractMultiplier(sym);
+            const notional = triggerPrice * multiplier;
+
+            const rawLeverage = calculateAdaptiveLeverage(notional, balance, 10, sym);
+            const effectiveLeverage = Math.min(rawLeverage, maxLevCap > 0 ? maxLevCap : 100);
+            const reqMargin = notional / effectiveLeverage;
+            const isMarginIssue = (balance > 0 && reqMargin > balance);
+
+            const execAlertKey = `${zoneKey}_EXECUTED`;
+            const lastExec = this.alertedZones.get(execAlertKey);
+
+            if (!lastExec || (nowMs - lastExec) > (12 * 60 * 60 * 1000)) {
+                this.alertedZones.set(execAlertKey, nowMs);
+                try {
+                    await sendWhatsAppTradeAlert({
+                        symbol: sym,
+                        side: zone.side,
+                        direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
+                        tradeCategory: zone.tradeCategory,
+                        expectedDuration: zone.expectedDuration,
+                        trade_category: zone.tradeCategory,
+                        expected_duration: zone.expectedDuration,
+                        entry_price: triggerPrice,
+                        stop_loss: zone.sl,
+                        take_profit: zone.tp,
+                        rrr: '1:3',
+                        capital_risk_percent: `${customRiskPct.toFixed(1)}%`,
+                        is_margin_warning: isMarginIssue,
+                        required_margin: reqMargin,
+                        available_balance: balance,
+                        order_type: `Market (${effectiveLeverage}x • ${triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
+                        order_id: isMarginIssue ? 'BLOCKED_MARGIN' : ('EXEC_' + Date.now().toString().slice(-6)),
+                        entry_time: new Date().toISOString()
+                    });
+                } catch (waErr) {
+                    console.error(`[Scanner - ${sym}] Stage 3 Trigger Alert Error:`, waErr.message);
+                }
+            }
+
+            if (!isMarginIssue) {
+                await this.executeStrategySignal(zone, triggerPrice, sym, effectiveLeverage);
+            } else {
+                this.logMessage(`⚠️ [MARGIN WARNING - ${sym}] Auto-execution skipped: Required margin ($${reqMargin.toFixed(2)} at ${effectiveLeverage}x) > Available balance ($${balance.toFixed(2)}). WhatsApp alert dispatched.`);
+            }
+        } finally {
+            this.executingSymbols.delete(sym);
+            if (this.executedZones.size > 150) {
+                const cutoff = nowMs - (24 * 60 * 60 * 1000);
+                for (const [k, v] of this.executedZones.entries()) {
+                    if (v < cutoff) this.executedZones.delete(k);
+                }
+            }
+        }
+    }
+
+    /**
+     * Real-Time WebSocket Ticker Stream (wss://socket.india.delta.exchange)
+     * Evaluates active setups and triggers execution with <1s latency the instant a level is hit.
+     */
+    startWebSocket() {
+        if (!this.isRunning) return;
+        if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+            return;
+        }
+
+        try {
+            const ws = new WebSocket('wss://socket.india.delta.exchange');
+            this.ws = ws;
+
+            ws.on('open', () => {
+                this.wsConnected = true;
+                this.latestStatus.wsConnected = true;
+                this.logMessage(`⚡ [REAL-TIME WS CONNECTED] Streaming live v2/ticker for: ${this.symbols.join(', ')}`);
+                ws.send(JSON.stringify({
+                    type: 'subscribe',
+                    payload: {
+                        channels: [{ name: 'v2/ticker', symbols: this.symbols }]
+                    }
+                }));
+
+                if (this.wsPingTimer) clearInterval(this.wsPingTimer);
+                this.wsPingTimer = setInterval(() => {
+                    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                        try {
+                            this.ws.send(JSON.stringify({ type: 'ping' }));
+                        } catch (_) {}
+                    }
+                }, 25000);
+            });
+
+            ws.on('message', (raw) => {
+                try {
+                    const msg = JSON.parse(raw.toString());
+                    if (msg.type === 'v2/ticker' && msg.symbol) {
+                        const livePrice = parseFloat(msg.close ?? msg.mark_price ?? msg.spot_price);
+                        if (Number.isFinite(livePrice) && livePrice > 0) {
+                            this.handleLiveTick(msg.symbol.toUpperCase(), livePrice);
+                        }
+                    }
+                } catch (_) {}
+            });
+
+            ws.on('close', () => {
+                this.wsConnected = false;
+                this.latestStatus.wsConnected = false;
+                if (this.wsPingTimer) {
+                    clearInterval(this.wsPingTimer);
+                    this.wsPingTimer = null;
+                }
+                if (this.isRunning) {
+                    this.wsReconnectTimer = setTimeout(() => this.startWebSocket(), 3500);
+                }
+            });
+
+            ws.on('error', (err) => {
+                this.wsConnected = false;
+                this.latestStatus.wsConnected = false;
+                console.warn('[Scanner WS] Error:', err.message);
+            });
+        } catch (err) {
+            this.wsConnected = false;
+            console.warn('[Scanner WS] Failed to connect:', err.message);
+            if (this.isRunning) {
+                this.wsReconnectTimer = setTimeout(() => this.startWebSocket(), 5000);
+            }
+        }
+    }
+
+    stopWebSocket() {
+        if (this.wsReconnectTimer) {
+            clearTimeout(this.wsReconnectTimer);
+            this.wsReconnectTimer = null;
+        }
+        if (this.wsPingTimer) {
+            clearInterval(this.wsPingTimer);
+            this.wsPingTimer = null;
+        }
+        if (this.ws) {
+            try { this.ws.close(); } catch (_) {}
+            this.ws = null;
+        }
+        this.wsConnected = false;
+        this.latestStatus.wsConnected = false;
+    }
+
+    /**
+     * Evaluate incoming sub-second tick against cached setups for instant execution
+     */
+    handleLiveTick(sym, livePrice) {
+        this.livePrices.set(sym, livePrice);
+        this.wsLastTickAt = new Date().toISOString();
+
+        const cached = this.symbolStatuses.get(sym);
+        if (!cached) return;
+
+        cached.livePrice = livePrice;
+        if (this.latestStatus && this.latestStatus.symbol === sym) {
+            this.latestStatus.livePrice = livePrice;
+            this.latestStatus.wsLastTickAt = this.wsLastTickAt;
+        }
+
+        const frames = [cached.scalp15m, cached.intraday1h, cached.swing4h].filter(Boolean);
+        for (const tf of frames) {
+            tf.livePrice = livePrice;
+            if (tf.targetZone) {
+                const entry = tf.targetZone.entryLimit;
+                if (entry) {
+                    tf.targetZone.distanceUsd = parseFloat(Math.abs(livePrice - entry).toFixed(4));
+                    tf.targetZone.distancePct = tf.targetZone.side === 'BUY'
+                        ? parseFloat((((livePrice - entry) / livePrice) * 100).toFixed(2))
+                        : parseFloat((((entry - livePrice) / livePrice) * 100).toFixed(2));
+                }
+            }
+        }
+
+        if (cached.bestSetup) {
+            cached.bestSetup.livePrice = livePrice;
+            if (cached.bestSetup.targetZone) {
+                cached.distancePct = cached.bestSetup.targetZone.distancePct;
+                cached.distanceUsd = cached.bestSetup.targetZone.distanceUsd;
+            }
+        }
+
+        if (!this.isRunning || this.executingSymbols.has(sym)) return;
+
+        // Check each timeframe setup for instant zone retest or momentum breakout
+        for (const tf of frames) {
+            const z = tf.targetZone;
+            if (tf.setupStatus === 'WAITING_FOR_RETEST' && z) {
+                const hitDemand = z.type === 'DEMAND' && z.top !== undefined && livePrice <= z.top && livePrice >= z.bottom;
+                const hitSupply = z.type === 'SUPPLY' && z.bottom !== undefined && livePrice >= z.bottom && livePrice <= z.top;
+
+                if (hitDemand || hitSupply) {
+                    tf.setupStatus = 'READY_FOR_EXECUTION';
+                    tf.setupStatusLabel = '🟢 SETUP READY: REAL-TIME RETEST CONFIRMED';
+                    this.processReadySignal(sym, z, livePrice, hitDemand ? 'WS_DEMAND_RETEST' : 'WS_SUPPLY_RETEST')
+                        .catch(e => console.error(`[Scanner WS Exec - ${sym}]`, e.message));
+                    return;
+                }
+
+                // Trigger Stage 2 Approaching alert immediately on tick if within 0.05%
+                const dist = z.distancePct;
+                if (dist !== null && dist !== undefined && Math.abs(dist) <= 0.05) {
+                    const zoneKey = `${sym}_${z.side}_${z.entryLimit}_${z.sl}`;
+                    const approachingKey = `${zoneKey}_APPROACHING`;
+                    const nowMs = Date.now();
+                    const lastAppr = this.alertedZones.get(approachingKey);
+                    if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
+                        this.alertedZones.set(approachingKey, nowMs);
+                        sendWhatsAppApproachingZoneAlert({
+                            symbol: sym,
+                            side: z.side,
+                            direction: z.side === 'BUY' ? 'LONG' : 'SHORT',
+                            tradeCategory: z.tradeCategory,
+                            expectedDuration: z.expectedDuration,
+                            trade_category: z.tradeCategory,
+                            expected_duration: z.expectedDuration,
+                            entry: z.entryLimit,
+                            sl: z.sl,
+                            tp: z.tp,
+                            livePrice,
+                            distancePct: dist
+                        }).catch(() => {});
+                    }
+                }
+            } else if (tf.setupStatus !== 'READY_FOR_EXECUTION' && tf.momentumWatch) {
+                const mw = tf.momentumWatch;
+                const atr = mw.atr14 || tf.atr14 || 0;
+                if (atr <= 0) continue;
+
+                if (mw.isBullishTrend && mw.bullImpulseCandle && mw.recentHigh && livePrice >= mw.recentHigh) {
+                    const fixedEntry = mw.recentHigh;
+                    const momSl = parseFloat((fixedEntry - (1.2 * atr)).toFixed(4));
+                    const momRisk = Math.abs(fixedEntry - momSl);
+                    const momTp = parseFloat((fixedEntry + (3 * momRisk)).toFixed(4));
+                    const momRiskPct = parseFloat(((momRisk / fixedEntry) * 100).toFixed(2));
+                    const tradeClass = this.classifyTrade(momRiskPct, tf.resolution);
+                    const momZone = {
+                        type: 'MOMENTUM_BREAKOUT',
+                        side: 'BUY',
+                        top: fixedEntry,
+                        bottom: momSl,
+                        sl: momSl,
+                        entryLimit: fixedEntry,
+                        tp: momTp,
+                        riskDist: parseFloat(momRisk.toFixed(4)),
+                        rewardDist: parseFloat((momRisk * 3).toFixed(4)),
+                        riskPct: momRiskPct,
+                        tradeCategory: tradeClass.category,
+                        expectedDuration: tradeClass.duration,
+                        timeframe: tradeClass.timeframe
+                    };
+                    tf.targetZone = momZone;
+                    tf.setupStatus = 'READY_FOR_EXECUTION';
+                    tf.setupStatusLabel = '🟢 SETUP READY: WS MOMENTUM BREAKOUT';
+                    this.processReadySignal(sym, momZone, livePrice, 'WS_MOMENTUM_BREAKOUT')
+                        .catch(e => console.error(`[Scanner WS Mom - ${sym}]`, e.message));
+                    return;
+                } else if (!mw.isBullishTrend && mw.bearImpulseCandle && mw.recentLow && livePrice <= mw.recentLow) {
+                    const fixedEntry = mw.recentLow;
+                    const momSl = parseFloat((fixedEntry + (1.2 * atr)).toFixed(4));
+                    const momRisk = Math.abs(momSl - fixedEntry);
+                    const momTp = parseFloat((fixedEntry - (3 * momRisk)).toFixed(4));
+                    const momRiskPct = parseFloat(((momRisk / fixedEntry) * 100).toFixed(2));
+                    const tradeClass = this.classifyTrade(momRiskPct, tf.resolution);
+                    const momZone = {
+                        type: 'MOMENTUM_BREAKDOWN',
+                        side: 'SELL',
+                        top: momSl,
+                        bottom: fixedEntry,
+                        sl: momSl,
+                        entryLimit: fixedEntry,
+                        tp: momTp,
+                        riskDist: parseFloat(momRisk.toFixed(4)),
+                        rewardDist: parseFloat((momRisk * 3).toFixed(4)),
+                        riskPct: momRiskPct,
+                        tradeCategory: tradeClass.category,
+                        expectedDuration: tradeClass.duration,
+                        timeframe: tradeClass.timeframe
+                    };
+                    tf.targetZone = momZone;
+                    tf.setupStatus = 'READY_FOR_EXECUTION';
+                    tf.setupStatusLabel = '🟢 SETUP READY: WS MOMENTUM BREAKDOWN';
+                    this.processReadySignal(sym, momZone, livePrice, 'WS_MOMENTUM_BREAKDOWN')
+                        .catch(e => console.error(`[Scanner WS Mom - ${sym}]`, e.message));
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
      * Dispatch trade signal to delta_bridge execution pipeline
      */
     async executeStrategySignal(zone, entryPrice, targetSymbol = this.symbol, customLeverage = 10) {
@@ -739,10 +1028,33 @@ class StrategyScanner {
                 baseStatus = this.symbolStatuses.get(clean);
             }
         }
+        const livePricesObj = {};
+        for (const [k, v] of this.livePrices.entries()) livePricesObj[k] = v;
+
+        const assetSummaries = {};
+        for (const [sym, st] of this.symbolStatuses.entries()) {
+            assetSummaries[sym] = {
+                symbol: sym,
+                livePrice: st.livePrice,
+                trend: st.trend,
+                setupStatus: st.setupStatus,
+                targetZone: st.targetZone,
+                distancePct: st.distancePct,
+                lastScanTime: st.lastScanTime
+            };
+        }
+
         return {
             ...baseStatus,
+            running: this.isRunning,
+            wsConnected: this.wsConnected,
+            wsLastTickAt: this.wsLastTickAt,
+            executionMode: 'REALTIME_WS_60S_CANDLES',
+            scanIntervalSeconds: Math.round(this.intervalMs / 1000),
+            livePrices: livePricesObj,
+            assetSummaries,
             symbols: this.symbols,
-            logs: this.logs.slice(0, 30)
+            logs: this.logs.slice(0, 40)
         };
     }
 
@@ -750,15 +1062,19 @@ class StrategyScanner {
         if (this.isRunning) return;
         this.isRunning = true;
         this.latestStatus.running = true;
-        this.logMessage(`🚀 [24/7 MULTI-ASSET SCANNER STARTED] Monitoring: ${this.symbols.join(', ')} on 15M`);
-        this.logMessage(`Checking candle closes every ${this.intervalMs / 1000}s...`);
+        this.logMessage(`🚀 [24/7 MULTI-ASSET SCANNER STARTED] Monitoring: ${this.symbols.join(', ')} (Real-Time WS + ${this.intervalMs / 1000}s Candles)`);
 
         this.scanOnce();
         this.timer = setInterval(() => this.scanOnce(), this.intervalMs);
+        this.startWebSocket();
     }
 
     stop() {
-        if (this.timer) clearInterval(this.timer);
+        if (this.timer) {
+            clearInterval(this.timer);
+            this.timer = null;
+        }
+        this.stopWebSocket();
         this.isRunning = false;
         this.latestStatus.running = false;
         this.logMessage(`🛑 [SCANNER PAUSED]`);
