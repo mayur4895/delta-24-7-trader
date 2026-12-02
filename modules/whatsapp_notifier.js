@@ -521,6 +521,8 @@ async function initWhatsApp() {
             version,
             auth: state,
             printQRInTerminal: false,
+            keepAliveIntervalMs: 25000,
+            connectTimeoutMs: 60000,
             logger: pino({ level: 'silent' }),
             browser: ['Delta Trader 24/7', 'Chrome', '1.0.0']
         });

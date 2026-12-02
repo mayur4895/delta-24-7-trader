@@ -10,8 +10,8 @@ services:
     envVars:
       - key: DELTA_ENV
         value: live_india
-      - key: SCAN_SYMBOL
-        value: XRPUSD
+      - key: SCAN_SYMBOLS
+        value: BTCUSD,ETHUSD,XRPUSD,PAXGUSD,SLVONUSD
       - key: SCAN_INTERVAL_SECONDS
         value: "60"
       - key: DELTA_API_KEY
