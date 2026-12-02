@@ -18,7 +18,10 @@ const WebSocket = require('ws');
 const { 
     handleTradeSignal, 
     loadConfig, 
-    fetchDeltaBalance, 
+    fetchDeltaBalance,
+    fetchDeltaPositions,
+    fetchDeltaOrders,
+    editDeltaStopLossOrder,
     getProductId, 
     getContractMultiplier,
     calculateAdaptiveLeverage 
@@ -26,7 +29,8 @@ const {
 const { 
     sendWhatsAppSetupFormingAlert, 
     sendWhatsAppApproachingZoneAlert, 
-    sendWhatsAppTradeAlert 
+    sendWhatsAppTradeAlert,
+    sendWhatsAppBreakevenAlert
 } = require('./modules/whatsapp_notifier');
 
 class StrategyScanner {
@@ -44,6 +48,8 @@ class StrategyScanner {
         this.alertedZones = new Map(); // key -> timestamp (strictly prevents multiple duplicate alerts)
         this.executedZones = new Map(); // key -> timestamp (prevents double order firing across WS ticks)
         this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
+        this.trackedPositions = new Map(); // symbol -> array of active open positions for +1R breakeven lock
+        this.breakevenLocks = new Set(); // orderId lock while modifying SL to breakeven
         this.livePrices = new Map(); // symbol -> latest real-time WebSocket price
         this.ws = null;
         this.wsConnected = false;
@@ -191,8 +197,9 @@ class StrategyScanner {
 
     /**
      * Deep Market Setup Diagnostic for Any Crypto Asset across 15M, 1H, or 4H
+     * Variant D High-Winrate Engine: 50 + 200 EMA + 4H Trend Confluence, Institutional Edge Zones Only
      */
-    async analyzeMarket(targetSymbol = this.symbol, resolution = '15') {
+    async analyzeMarket(targetSymbol = this.symbol, resolution = '15', options = {}) {
         const candles = await this.fetchDeltaCandles(targetSymbol, resolution);
         if (candles.length < 50) {
             return {
@@ -208,14 +215,29 @@ class StrategyScanner {
         const wsTickPrice = this.livePrices ? this.livePrices.get(targetSymbol.toUpperCase()) : null;
         const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : liveCandle.close;
 
-        // 1. Calculate 50 EMA on the active timeframe
+        // 1. Calculate 50 EMA + 200 EMA Macro Trend Filter
         const emaPeriod = Math.min(50, Math.floor(candles.length / 2));
+        const ema200Period = Math.min(200, Math.floor(candles.length * 0.85));
         const emas = this.computeEMA(candles, emaPeriod);
+        const emas200 = this.computeEMA(candles, ema200Period);
         const atrs = this.computeATR(candles, 14);
 
         const currentEMA = emas[closedIdx];
+        const currentEMA200 = emas200[closedIdx];
         const currentATR = atrs[closedIdx];
-        const isBullishTrend = closedCandle.close > currentEMA;
+
+        const localBull = closedCandle.close > currentEMA && closedCandle.close > currentEMA200;
+        const localBear = closedCandle.close < currentEMA && closedCandle.close < currentEMA200;
+        const htTrend = options.htTrend || null;
+
+        let trend = localBull ? 'BULLISH' : localBear ? 'BEARISH' : 'NEUTRAL';
+        if ((resolution === '15' || resolution === '60') && htTrend && htTrend !== 'NEUTRAL') {
+            if (localBull && htTrend === 'BULLISH') trend = 'BULLISH';
+            else if (localBear && htTrend === 'BEARISH') trend = 'BEARISH';
+            else trend = 'NEUTRAL';
+        }
+        const isBullishTrend = trend === 'BULLISH';
+        const isBearishTrend = trend === 'BEARISH';
 
         // 2. Identify Fresh Institutional Supply & Demand Zones
         const detectedZones = [];
@@ -234,8 +256,7 @@ class StrategyScanner {
                 const risk = Math.abs(entry - sl);
                 const riskPct = (risk / entry) * 100;
 
-                // Timeframe-adapted risk limit
-                if (riskPct <= maxRiskPct && risk <= atr * 2.5) {
+                if (risk > 0 && riskPct <= maxRiskPct && risk <= atr * 2.5) {
                     const tp = parseFloat((entry + (risk * 3)).toFixed(4));
                     const tradeClass = this.classifyTrade(riskPct, resolution);
 
@@ -267,8 +288,7 @@ class StrategyScanner {
                 const risk = Math.abs(sl - entry);
                 const riskPct = (risk / entry) * 100;
 
-                // Timeframe-adapted risk limit
-                if (riskPct <= maxRiskPct && risk <= atr * 2.5) {
+                if (risk > 0 && riskPct <= maxRiskPct && risk <= atr * 2.5) {
                     const tp = parseFloat((entry - (risk * 3)).toFixed(4));
                     const tradeClass = this.classifyTrade(riskPct, resolution);
 
@@ -324,117 +344,45 @@ class StrategyScanner {
             distUsd = parseFloat(Math.abs(currentPrice - freshDemand.entryLimit).toFixed(4));
             distPct = parseFloat((((currentPrice - freshDemand.entryLimit) / currentPrice) * 100).toFixed(2));
 
-            // Retest: Candle close touch OR live bar low tapping the zone
-            const touchedDemand = (closedCandle.low <= freshDemand.top && closedCandle.close >= freshDemand.bottom) ||
-                                  (liveCandle.low <= freshDemand.top && currentPrice >= freshDemand.bottom);
+            // Institutional Edge Retest + Anti-Invalidation Guard (price must still hold above SL)
+            const touchedDemand = ((closedCandle.low <= freshDemand.top && closedCandle.close > freshDemand.sl) ||
+                                   (liveCandle.low <= freshDemand.top && currentPrice > freshDemand.sl)) &&
+                                  currentPrice > freshDemand.sl;
             if (touchedDemand) {
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: RETEST CONFIRMED';
-                simpleExplanation = `${tfLabel} Bullish trend confirmed (above EMA $${currentEMA.toFixed(2)}). Price touched Demand Zone ($${freshDemand.entryLimit.toFixed(2)}). 1:3 RRR long setup ready for execution.`;
+                simpleExplanation = `${tfLabel} Bullish confluence (50/200 EMA + 4H aligned). Price tapped Demand Zone ($${freshDemand.entryLimit.toFixed(2)}). 1:3 RRR long with +1R Breakeven Lock ready.`;
             } else {
                 setupStatus = 'WAITING_FOR_RETEST';
                 setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR PULLBACK';
-                simpleExplanation = `${tfLabel} Macro trend is BULLISH above EMA ($${currentEMA.toFixed(2)}). Fresh Demand Zone at $${freshDemand.entryLimit.toFixed(2)} (SL: $${freshDemand.sl.toFixed(2)} | TP: $${freshDemand.tp.toFixed(2)}). Current price is $${currentPrice.toFixed(2)}, which is ${distPct}% ($${distUsd}) above zone. Awaiting pullback or resting limit order fill.`;
+                simpleExplanation = `${tfLabel} Bullish confluence (above 50/200 EMA & 4H aligned). Fresh Demand Zone at $${freshDemand.entryLimit.toFixed(2)} (SL: $${freshDemand.sl.toFixed(2)} | TP: $${freshDemand.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) above zone.`;
             }
-        } else if (!isBullishTrend && freshSupply) {
+        } else if (isBearishTrend && freshSupply) {
             targetZone = freshSupply;
             distUsd = parseFloat(Math.abs(freshSupply.entryLimit - currentPrice).toFixed(4));
             distPct = parseFloat((((freshSupply.entryLimit - currentPrice) / currentPrice) * 100).toFixed(2));
 
-            // Retest: Candle close touch OR live bar high tapping the zone
-            const touchedSupply = (closedCandle.high >= freshSupply.bottom && closedCandle.close <= freshSupply.top) ||
-                                  (liveCandle.high >= freshSupply.bottom && currentPrice <= freshSupply.top);
+            // Institutional Edge Retest + Anti-Invalidation Guard (price must still hold below SL)
+            const touchedSupply = ((closedCandle.high >= freshSupply.bottom && closedCandle.close < freshSupply.sl) ||
+                                   (liveCandle.high >= freshSupply.bottom && currentPrice < freshSupply.sl)) &&
+                                  currentPrice < freshSupply.sl;
             if (touchedSupply) {
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: RETEST CONFIRMED';
-                simpleExplanation = `${tfLabel} Bearish trend confirmed (below EMA $${currentEMA.toFixed(2)}). Price touched Supply Zone ($${freshSupply.entryLimit.toFixed(2)}). 1:3 RRR short setup ready for execution.`;
+                simpleExplanation = `${tfLabel} Bearish confluence (50/200 EMA + 4H aligned). Price tapped Supply Zone ($${freshSupply.entryLimit.toFixed(2)}). 1:3 RRR short with +1R Breakeven Lock ready.`;
             } else {
                 setupStatus = 'WAITING_FOR_RETEST';
                 setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR RALLY';
-                simpleExplanation = `${tfLabel} Macro trend is BEARISH below EMA ($${currentEMA.toFixed(2)}). Fresh Supply Zone at $${freshSupply.entryLimit.toFixed(2)} (SL: $${freshSupply.sl.toFixed(2)} | TP: $${freshSupply.tp.toFixed(2)}). Current price is $${currentPrice.toFixed(2)}, which is ${distPct}% ($${distUsd}) below zone. Awaiting rally or resting limit order fill.`;
+                simpleExplanation = `${tfLabel} Bearish confluence (below 50/200 EMA & 4H aligned). Fresh Supply Zone at $${freshSupply.entryLimit.toFixed(2)} (SL: $${freshSupply.sl.toFixed(2)} | TP: $${freshSupply.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) below zone.`;
             }
+        } else if (trend === 'NEUTRAL') {
+            setupStatus = 'NO_DISPLACEMENT_ZONE';
+            setupStatusLabel = '⚪ FILTERED: WAITING FOR MTF CONFLUENCE';
+            simpleExplanation = `${tfLabel} waiting for 50 EMA ($${currentEMA.toFixed(2)}), 200 EMA ($${currentEMA200.toFixed(2)}), and 4H Macro Trend alignment (${htTrend || 'SYNCING'}). Counter-trend trades blocked to protect win rate.`;
         } else {
             setupStatus = 'NO_DISPLACEMENT_ZONE';
             setupStatusLabel = '⚪ NO SETUP YET: CONSOLIDATING';
-            simpleExplanation = `${tfLabel} Trend is ${isBullishTrend ? 'BULLISH' : 'BEARISH'} (EMA is at $${currentEMA.toFixed(2)}). Market is consolidating without fresh institutional displacement.`;
-        }
-
-        // 3. Momentum Continuation Breakout (Option A / Option C institutional trigger)
-        // If price hasn't pulled back to deep zone, but is breaking out with strong volume/ATR:
-        let recentHigh = -Infinity;
-        let recentLow = Infinity;
-        const lookback = Math.min(10, closedIdx);
-        for (let k = closedIdx - lookback; k < closedIdx; k++) {
-            if (candles[k].high > recentHigh) recentHigh = candles[k].high;
-            if (candles[k].low < recentLow) recentLow = candles[k].low;
-        }
-        const bullImpulseCandle = closedCandle.close > closedCandle.open && (closedCandle.close - closedCandle.open) >= (currentATR * 0.7);
-        const bearImpulseCandle = closedCandle.open > closedCandle.close && (closedCandle.open - closedCandle.close) >= (currentATR * 0.7);
-
-        if (setupStatus !== 'READY_FOR_EXECUTION') {
-            // Bullish Breakout (Entry, SL, TP anchored to structural recentHigh — never drifts with live tick)
-            if (isBullishTrend && currentPrice >= recentHigh && bullImpulseCandle) {
-                const fixedEntry = parseFloat(recentHigh.toFixed(4));
-                const momSl = parseFloat((fixedEntry - (1.2 * currentATR)).toFixed(4));
-                const momRisk = Math.abs(fixedEntry - momSl);
-                const momTp = parseFloat((fixedEntry + (3 * momRisk)).toFixed(4));
-                const momRiskPct = parseFloat(((momRisk / fixedEntry) * 100).toFixed(2));
-                const tradeClass = this.classifyTrade(momRiskPct, resolution);
-                distUsd = parseFloat(Math.abs(currentPrice - fixedEntry).toFixed(4));
-                distPct = parseFloat((((currentPrice - fixedEntry) / currentPrice) * 100).toFixed(2));
-
-                targetZone = {
-                    type: 'MOMENTUM_BREAKOUT',
-                    side: 'BUY',
-                    top: fixedEntry,
-                    bottom: momSl,
-                    sl: momSl,
-                    entryLimit: fixedEntry,
-                    tp: momTp,
-                    riskDist: parseFloat(momRisk.toFixed(4)),
-                    rewardDist: parseFloat((momRisk * 3).toFixed(4)),
-                    riskPct: momRiskPct,
-                    tradeCategory: tradeClass.category,
-                    expectedDuration: tradeClass.duration,
-                    timeframe: tradeClass.timeframe,
-                    time: closedCandle.time,
-                    mitigated: false
-                };
-                setupStatus = 'READY_FOR_EXECUTION';
-                setupStatusLabel = '🟢 SETUP READY: MOMENTUM BREAKOUT';
-                simpleExplanation = `${tfLabel} Bullish Momentum Breakout! Price ($${currentPrice.toFixed(2)}) broke above ${lookback}-bar level ($${fixedEntry.toFixed(2)}) with strong ATR expansion. Entry locked at $${fixedEntry.toFixed(2)}.`;
-            } else if (!isBullishTrend && currentPrice <= recentLow && bearImpulseCandle) {
-                // Bearish Breakdown (Entry, SL, TP anchored to structural recentLow — never drifts with live tick)
-                const fixedEntry = parseFloat(recentLow.toFixed(4));
-                const momSl = parseFloat((fixedEntry + (1.2 * currentATR)).toFixed(4));
-                const momRisk = Math.abs(momSl - fixedEntry);
-                const momTp = parseFloat((fixedEntry - (3 * momRisk)).toFixed(4));
-                const momRiskPct = parseFloat(((momRisk / fixedEntry) * 100).toFixed(2));
-                const tradeClass = this.classifyTrade(momRiskPct, resolution);
-                distUsd = parseFloat(Math.abs(fixedEntry - currentPrice).toFixed(4));
-                distPct = parseFloat((((fixedEntry - currentPrice) / currentPrice) * 100).toFixed(2));
-
-                targetZone = {
-                    type: 'MOMENTUM_BREAKDOWN',
-                    side: 'SELL',
-                    top: momSl,
-                    bottom: fixedEntry,
-                    sl: momSl,
-                    entryLimit: fixedEntry,
-                    tp: momTp,
-                    riskDist: parseFloat(momRisk.toFixed(4)),
-                    rewardDist: parseFloat((momRisk * 3).toFixed(4)),
-                    riskPct: momRiskPct,
-                    tradeCategory: tradeClass.category,
-                    expectedDuration: tradeClass.duration,
-                    timeframe: tradeClass.timeframe,
-                    time: closedCandle.time,
-                    mitigated: false
-                };
-                setupStatus = 'READY_FOR_EXECUTION';
-                setupStatusLabel = '🟢 SETUP READY: MOMENTUM BREAKDOWN';
-                simpleExplanation = `${tfLabel} Bearish Momentum Breakdown! Price ($${currentPrice.toFixed(2)}) broke below ${lookback}-bar level ($${fixedEntry.toFixed(2)}) with strong ATR expansion. Entry locked at $${fixedEntry.toFixed(2)}.`;
-            }
+            simpleExplanation = `${tfLabel} Trend is ${trend} (50/200 EMA aligned). Market consolidating without a fresh unmitigated >= 1.5x ATR institutional zone.`;
         }
 
         return {
@@ -444,9 +392,10 @@ class StrategyScanner {
             livePrice: currentPrice,
             candleClose: closedCandle.close,
             candleTime: new Date(closedCandle.time).toISOString(),
-            trend: isBullishTrend ? 'BULLISH' : 'BEARISH',
-            trendConfluence: isBullishTrend ? 'BUY_ONLY' : 'SELL_ONLY',
+            trend: trend,
+            trendConfluence: isBullishTrend ? 'BUY_ONLY' : isBearishTrend ? 'SELL_ONLY' : 'WAIT_ALIGNMENT',
             ema4h: parseFloat(currentEMA.toFixed(4)),
+            ema200: parseFloat(currentEMA200.toFixed(4)),
             atr14: parseFloat(currentATR.toFixed(4)),
             setupBuilt: targetZone !== null,
             setupStatus: setupStatus,
@@ -465,18 +414,10 @@ class StrategyScanner {
                 tradeCategory: targetZone.tradeCategory || this.classifyTrade(0.5, resolution).category,
                 expectedDuration: targetZone.expectedDuration || this.classifyTrade(0.5, resolution).duration,
                 timeframe: targetZone.timeframe || tfLabel,
-                rrr: '1:3',
+                rrr: '1:3 (+1R BE)',
                 distanceUsd: distUsd,
                 distancePct: distPct
             } : null,
-            momentumWatch: {
-                recentHigh: Number.isFinite(recentHigh) ? parseFloat(recentHigh.toFixed(4)) : null,
-                recentLow: Number.isFinite(recentLow) ? parseFloat(recentLow.toFixed(4)) : null,
-                bullImpulseCandle,
-                bearImpulseCandle,
-                isBullishTrend,
-                atr14: parseFloat(currentATR.toFixed(4))
-            },
             tradeCategory: targetZone ? (targetZone.tradeCategory || this.classifyTrade(0.5, resolution).category) : this.classifyTrade(0.5, resolution).category,
             expectedDuration: targetZone ? (targetZone.expectedDuration || this.classifyTrade(0.5, resolution).duration) : this.classifyTrade(0.5, resolution).duration,
             simpleExplanation: simpleExplanation,
@@ -485,26 +426,27 @@ class StrategyScanner {
     }
 
     /**
-     * Parallel Multi-Timeframe Institutional Engine: 15M (Scalp), 1H (Intraday), 4H (Swing)
+     * Parallel Multi-Timeframe Institutional Engine (Variant D):
+     * Evaluates 4H Macro Trend first, then runs 15M (Primary) and 1H (Diagnostic) with strict 4H confluence.
      */
     async analyzeMultiTimeframe(targetSymbol = this.symbol) {
         try {
-            const [scalp15m, intraday1h, swing4h] = await Promise.all([
-                this.analyzeMarket(targetSymbol, '15'),
-                this.analyzeMarket(targetSymbol, '60'),
-                this.analyzeMarket(targetSymbol, '240')
+            const swing4h = await this.analyzeMarket(targetSymbol, '240');
+            const htTrend = swing4h && !swing4h.error ? swing4h.trend : null;
+
+            const [scalp15m, intraday1h] = await Promise.all([
+                this.analyzeMarket(targetSymbol, '15', { htTrend }),
+                this.analyzeMarket(targetSymbol, '60', { htTrend })
             ]);
 
-            // Prioritize: Any setup ready for execution, or whichever setup is closest to retest
+            // Auto-execution priority: 15M aligned with 4H & 200 EMA, or 4H Swing Zone (1H excluded from auto-exec)
             let best = scalp15m;
-            if (intraday1h && intraday1h.setupStatus === 'READY_FOR_EXECUTION') {
-                best = intraday1h;
-            } else if (scalp15m && scalp15m.setupStatus === 'READY_FOR_EXECUTION') {
+            if (scalp15m && scalp15m.setupStatus === 'READY_FOR_EXECUTION') {
                 best = scalp15m;
             } else if (swing4h && swing4h.setupStatus === 'READY_FOR_EXECUTION') {
                 best = swing4h;
-            } else if (intraday1h && intraday1h.targetZone && (!best.targetZone || Math.abs(intraday1h.targetZone.distancePct || 999) < Math.abs(best.targetZone.distancePct || 999))) {
-                best = intraday1h;
+            } else if (swing4h && swing4h.targetZone && (!best?.targetZone || Math.abs(swing4h.targetZone.distancePct || 999) < Math.abs(best.targetZone.distancePct || 999))) {
+                best = swing4h;
             }
 
             return {
@@ -527,9 +469,152 @@ class StrategyScanner {
     }
 
     /**
-     * Run multi-asset scan across all configured watchlists (BTC, ETH, XRP, Gold)
+     * Refresh active open Delta positions & attach reduce-only Stop-Loss order IDs for +1R Breakeven tracking
+     */
+    async refreshOpenPositionsForBreakeven() {
+        try {
+            const config = loadConfig();
+            if (!config.delta.api_key || !config.delta.api_secret) return;
+
+            const [posRes, ordRes] = await Promise.all([
+                fetchDeltaPositions(config),
+                fetchDeltaOrders(config)
+            ]);
+            if (!posRes.success || !ordRes.success) return;
+
+            const newMap = new Map();
+            const positions = posRes.positions || [];
+            const orders = ordRes.orders || [];
+
+            for (const pos of positions) {
+                const sym = (pos.symbol || '').toUpperCase();
+                if (!sym || !pos.entryPrice || pos.entryPrice <= 0) continue;
+
+                const matchingOrders = orders.filter(o =>
+                    (o.product_symbol || '').toUpperCase() === sym &&
+                    (o.reduce_only === true || String(o.reduce_only) === 'true')
+                );
+
+                // Find active Stop-Loss order and Take-Profit order
+                let slOrder = matchingOrders.find(o => o.stop_order_type === 'stop_loss_order');
+                let tpOrder = matchingOrders.find(o => o.stop_order_type === 'take_profit_order');
+
+                if (!slOrder) {
+                    slOrder = matchingOrders.find(o => {
+                        const sp = parseFloat(o.stop_price || 0);
+                        if (sp <= 0) return false;
+                        return pos.side === 'BUY' ? sp < pos.entryPrice : sp > pos.entryPrice;
+                    });
+                }
+                if (!tpOrder) {
+                    tpOrder = matchingOrders.find(o => {
+                        const sp = parseFloat(o.stop_price || o.limit_price || 0);
+                        if (sp <= 0) return false;
+                        return pos.side === 'BUY' ? sp > pos.entryPrice : sp < pos.entryPrice;
+                    });
+                }
+
+                if (!slOrder || !slOrder.id || !slOrder.product_id) continue;
+                const oldSl = parseFloat(slOrder.stop_price || 0);
+                if (oldSl <= 0) continue;
+
+                const tpPrice = tpOrder ? parseFloat(tpOrder.stop_price || tpOrder.limit_price || 0) : 0;
+                const oneR = tpPrice > 0
+                    ? Math.abs(tpPrice - pos.entryPrice) / 3
+                    : Math.abs(pos.entryPrice - oldSl);
+                if (oneR <= 0) continue;
+
+                const alreadyProtected = pos.side === 'BUY' ? oldSl >= pos.entryPrice : oldSl <= pos.entryPrice;
+                if (alreadyProtected) continue;
+
+                const list = newMap.get(sym) || [];
+                list.push({
+                    symbol: sym,
+                    productId: Number(slOrder.product_id),
+                    side: pos.side,
+                    entryPrice: pos.entryPrice,
+                    slOrderId: Number(slOrder.id),
+                    slLimitPrice: slOrder.limit_price ? parseFloat(slOrder.limit_price) : null,
+                    oldSl,
+                    oneR,
+                    tpPrice: tpPrice || null,
+                    movedBe: false
+                });
+                newMap.set(sym, list);
+            }
+
+            this.trackedPositions = newMap;
+            // Check immediately against latest known prices
+            for (const [sym] of newMap.entries()) {
+                const lp = this.livePrices.get(sym);
+                if (lp) {
+                    await this.checkPositionBreakevenOnTick(sym, lp);
+                }
+            }
+        } catch (err) {
+            console.warn('[Breakeven Tracker] Refresh error:', err.message);
+        }
+    }
+
+    /**
+     * Triggered on every live WebSocket tick: moves Stop-Loss to +0.1R Breakeven once price reaches +1R
+     */
+    async checkPositionBreakevenOnTick(sym, livePrice) {
+        const list = this.trackedPositions.get(sym);
+        if (!list || list.length === 0) return;
+
+        for (const item of list) {
+            if (item.movedBe || this.breakevenLocks.has(item.slOrderId)) continue;
+
+            const triggerReached = item.side === 'BUY'
+                ? livePrice >= (item.entryPrice + item.oneR)
+                : livePrice <= (item.entryPrice - item.oneR);
+
+            if (!triggerReached) continue;
+
+            this.breakevenLocks.add(item.slOrderId);
+            try {
+                const lockOffset = item.oneR * 0.10; // Lock +0.1R above entry to cover exchange fees
+                const decimals = item.entryPrice < 5 ? 4 : item.entryPrice < 200 ? 3 : 2;
+                const newSlRaw = item.side === 'BUY'
+                    ? item.entryPrice + lockOffset
+                    : item.entryPrice - lockOffset;
+                const newSl = parseFloat(newSlRaw.toFixed(decimals));
+
+                const config = loadConfig();
+                const res = await editDeltaStopLossOrder(config, {
+                    orderId: item.slOrderId,
+                    productId: item.productId,
+                    stopPrice: newSl,
+                    limitPrice: item.slLimitPrice ? newSl : null
+                });
+
+                if (res.success) {
+                    item.movedBe = true;
+                    this.logMessage(`🛡️ [BREAKEVEN LOCK - ${sym}] +1R reached ($${livePrice})! Moved SL #${item.slOrderId} from $${item.oldSl} -> $${newSl} (+0.1R protected).`);
+                    sendWhatsAppBreakevenAlert({
+                        symbol: sym,
+                        side: item.side,
+                        orderId: item.slOrderId,
+                        entryPrice: item.entryPrice,
+                        oldSl: item.oldSl,
+                        newSl,
+                        tp: item.tpPrice
+                    }).catch(() => {});
+                } else {
+                    this.logMessage(`⚠️ [BREAKEVEN EDIT SKIPPED - ${sym}] Delta SL edit failed: ${res.error}`);
+                }
+            } finally {
+                this.breakevenLocks.delete(item.slOrderId);
+            }
+        }
+    }
+
+    /**
+     * Run multi-asset scan across all configured watchlists (BTC, ETH, XRP, Gold, Silver)
      */
     async scanOnce() {
+        await this.refreshOpenPositionsForBreakeven();
         const timestampStr = new Date().toISOString().replace('T', ' ').substring(0, 19);
         for (const sym of this.symbols) {
             try {
@@ -846,6 +931,9 @@ class StrategyScanner {
         this.livePrices.set(sym, livePrice);
         this.wsLastTickAt = new Date().toISOString();
 
+        // Check live +1R Breakeven Profit Lock even between 60s REST polls
+        this.checkPositionBreakevenOnTick(sym, livePrice).catch(() => {});
+
         const cached = this.symbolStatuses.get(sym);
         if (!cached) return;
 
@@ -879,12 +967,14 @@ class StrategyScanner {
 
         if (!this.isRunning || this.executingSymbols.has(sym)) return;
 
-        // Check each timeframe setup for instant zone retest or momentum breakout
-        for (const tf of frames) {
+        // Variant D: Auto-execute 15M & 4H Institutional Zone Retests only (1H excluded, no momentum chasing)
+        const execFrames = [cached.scalp15m, cached.swing4h].filter(Boolean);
+        for (const tf of execFrames) {
             const z = tf.targetZone;
             if (tf.setupStatus === 'WAITING_FOR_RETEST' && z) {
-                const hitDemand = z.type === 'DEMAND' && z.top !== undefined && livePrice <= z.top && livePrice >= z.bottom;
-                const hitSupply = z.type === 'SUPPLY' && z.bottom !== undefined && livePrice >= z.bottom && livePrice <= z.top;
+                // Anti-invalidation guard: must be inside zone AND strictly inside SL (no blown wicks)
+                const hitDemand = z.type === 'DEMAND' && z.top !== undefined && livePrice <= z.top && livePrice > z.sl;
+                const hitSupply = z.type === 'SUPPLY' && z.bottom !== undefined && livePrice >= z.bottom && livePrice < z.sl;
 
                 if (hitDemand || hitSupply) {
                     tf.setupStatus = 'READY_FOR_EXECUTION';
@@ -919,68 +1009,6 @@ class StrategyScanner {
                         }).catch(() => {});
                     }
                 }
-            } else if (tf.setupStatus !== 'READY_FOR_EXECUTION' && tf.momentumWatch) {
-                const mw = tf.momentumWatch;
-                const atr = mw.atr14 || tf.atr14 || 0;
-                if (atr <= 0) continue;
-
-                if (mw.isBullishTrend && mw.bullImpulseCandle && mw.recentHigh && livePrice >= mw.recentHigh) {
-                    const fixedEntry = mw.recentHigh;
-                    const momSl = parseFloat((fixedEntry - (1.2 * atr)).toFixed(4));
-                    const momRisk = Math.abs(fixedEntry - momSl);
-                    const momTp = parseFloat((fixedEntry + (3 * momRisk)).toFixed(4));
-                    const momRiskPct = parseFloat(((momRisk / fixedEntry) * 100).toFixed(2));
-                    const tradeClass = this.classifyTrade(momRiskPct, tf.resolution);
-                    const momZone = {
-                        type: 'MOMENTUM_BREAKOUT',
-                        side: 'BUY',
-                        top: fixedEntry,
-                        bottom: momSl,
-                        sl: momSl,
-                        entryLimit: fixedEntry,
-                        tp: momTp,
-                        riskDist: parseFloat(momRisk.toFixed(4)),
-                        rewardDist: parseFloat((momRisk * 3).toFixed(4)),
-                        riskPct: momRiskPct,
-                        tradeCategory: tradeClass.category,
-                        expectedDuration: tradeClass.duration,
-                        timeframe: tradeClass.timeframe
-                    };
-                    tf.targetZone = momZone;
-                    tf.setupStatus = 'READY_FOR_EXECUTION';
-                    tf.setupStatusLabel = '🟢 SETUP READY: WS MOMENTUM BREAKOUT';
-                    this.processReadySignal(sym, momZone, livePrice, 'WS_MOMENTUM_BREAKOUT')
-                        .catch(e => console.error(`[Scanner WS Mom - ${sym}]`, e.message));
-                    return;
-                } else if (!mw.isBullishTrend && mw.bearImpulseCandle && mw.recentLow && livePrice <= mw.recentLow) {
-                    const fixedEntry = mw.recentLow;
-                    const momSl = parseFloat((fixedEntry + (1.2 * atr)).toFixed(4));
-                    const momRisk = Math.abs(momSl - fixedEntry);
-                    const momTp = parseFloat((fixedEntry - (3 * momRisk)).toFixed(4));
-                    const momRiskPct = parseFloat(((momRisk / fixedEntry) * 100).toFixed(2));
-                    const tradeClass = this.classifyTrade(momRiskPct, tf.resolution);
-                    const momZone = {
-                        type: 'MOMENTUM_BREAKDOWN',
-                        side: 'SELL',
-                        top: momSl,
-                        bottom: fixedEntry,
-                        sl: momSl,
-                        entryLimit: fixedEntry,
-                        tp: momTp,
-                        riskDist: parseFloat(momRisk.toFixed(4)),
-                        rewardDist: parseFloat((momRisk * 3).toFixed(4)),
-                        riskPct: momRiskPct,
-                        tradeCategory: tradeClass.category,
-                        expectedDuration: tradeClass.duration,
-                        timeframe: tradeClass.timeframe
-                    };
-                    tf.targetZone = momZone;
-                    tf.setupStatus = 'READY_FOR_EXECUTION';
-                    tf.setupStatusLabel = '🟢 SETUP READY: WS MOMENTUM BREAKDOWN';
-                    this.processReadySignal(sym, momZone, livePrice, 'WS_MOMENTUM_BREAKDOWN')
-                        .catch(e => console.error(`[Scanner WS Mom - ${sym}]`, e.message));
-                    return;
-                }
             }
         }
     }
@@ -1012,6 +1040,9 @@ class StrategyScanner {
         this.logMessage(`[DISPATCHING TO DELTA INDIA] ${zone.side} ${sym} @ $${entryPrice} (${customLeverage}x Leverage | SL: $${zone.sl} | TP: $${zone.tp})`);
         const result = await handleTradeSignal(payload);
         this.logMessage(`[EXECUTION RESULT - ${sym}]: Verdict=${result.verdict} | RejectReason=${result.reject_reason || 'NONE'}`);
+        if (result && result.verdict === 'APPROVED') {
+            await this.refreshOpenPositionsForBreakeven().catch(() => {});
+        }
         this.latestStatus.lastSignal = {
             time: new Date().toISOString(),
             symbol: sym,

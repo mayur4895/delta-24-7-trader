@@ -513,6 +513,71 @@ async function cancelDeltaOrder(config, orderId, productId) {
     });
 }
 
+async function editDeltaStopLossOrder(config, { orderId, productId, stopPrice, limitPrice }) {
+    if (!config.delta.api_key || !config.delta.api_secret) {
+        return { success: false, error: 'MISSING_API_CREDENTIALS' };
+    }
+    if (!orderId || !productId || !stopPrice) {
+        return { success: false, error: 'MISSING_PARAMETERS' };
+    }
+
+    return new Promise((resolve) => {
+        const timestamp = Math.floor(Date.now() / 1000).toString();
+        const pathStr = '/v2/orders';
+        const payload = {
+            id: Number(orderId),
+            product_id: Number(productId),
+            stop_price: String(stopPrice),
+        };
+        if (limitPrice && Number(limitPrice) > 0) {
+            payload.limit_price = String(limitPrice);
+        }
+        const bodyStr = JSON.stringify(payload);
+        const signature = createDeltaSignature(config.delta.api_secret, 'PUT', timestamp, pathStr, '', bodyStr);
+        const host = getDeltaBaseUrl(config.delta.environment);
+
+        const req = https.request({
+            hostname: host,
+            path: pathStr,
+            method: 'PUT',
+            headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'api-key': config.delta.api_key,
+                'timestamp': timestamp,
+                'signature': signature,
+                'User-Agent': 'Mozilla/5.0',
+                'Content-Length': Buffer.byteLength(bodyStr)
+            }
+        }, (res) => {
+            let data = '';
+            res.on('data', c => data += c);
+            res.on('end', () => {
+                try {
+                    const parsed = JSON.parse(data);
+                    if (res.statusCode >= 200 && res.statusCode < 300 && parsed.success !== false) {
+                        resolve({ success: true, response: parsed });
+                    } else {
+                        const errMsg = (parsed.error && (parsed.error.message || parsed.error.code)) ||
+                                       parsed.message ||
+                                       `Exchange returned HTTP ${res.statusCode}`;
+                        resolve({ success: false, http_status: res.statusCode, error: errMsg, response: parsed });
+                    }
+                } catch (e) {
+                    resolve({
+                        success: false,
+                        http_status: res.statusCode,
+                        error: `Non-JSON response from Delta (HTTP ${res.statusCode}): ${data.slice(0, 120)}`
+                    });
+                }
+            });
+        });
+        req.on('error', (err) => resolve({ success: false, error: err.message }));
+        req.write(bodyStr);
+        req.end();
+    });
+}
+
 function executeDeltaApiCall(host, deltaPayload, config) {
     return new Promise((resolve) => {
         if (!config.delta.api_key || !config.delta.api_secret) {
@@ -3219,6 +3284,7 @@ module.exports = {
     fetchDeltaPositions,
     fetchDeltaOrders,
     cancelDeltaOrder,
+    editDeltaStopLossOrder,
     calculateAdaptiveLeverage
 };
 

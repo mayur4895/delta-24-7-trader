@@ -511,6 +511,42 @@ async function sendWhatsAppTradeAlert(tradeData, config = {}) {
 }
 
 /**
+ * Send Breakeven Protection Alert when position reaches +1R and SL locks +0.1R
+ */
+async function sendWhatsAppBreakevenAlert(info) {
+    if (!triggerSettings.enabled || !triggerSettings.stage3_execution) {
+        return { skipped: true, reason: 'Execution alerts disabled' };
+    }
+    const sym = info.symbol || 'ASSET';
+    const signature = `BE_${sym}_${info.orderId || info.entryPrice}`;
+    const lastSent = sentSignatures.get(signature);
+    const now = Date.now();
+    if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
+        return { skipped: true, reason: 'Breakeven alert already delivered' };
+    }
+    sentSignatures.set(signature, now);
+
+    const text =
+`🛡️ *Delta Breakeven Lock Activated (+1R Hit)*
+
+• Asset: *${sym}*
+• Direction: *${info.side === 'BUY' ? 'LONG' : 'SHORT'}*
+• Entry Price: *$${info.entryPrice}*
+• Old Stop-Loss: *$${info.oldSl}*
+• New Protected SL: *$${info.newSl}* (+0.1R Fee-Covered)
+• Target (3R): *$${info.tp || 'Active'}*
+
+Risk eliminated — position is now risk-free running toward 1:3 Target.`;
+
+    const results = [];
+    for (const r of activeRecipients.filter(x => x.enabled !== false)) {
+        const res = await sendOrQueueMessage(r, text, 'Breakeven Lock Alert');
+        results.push(res);
+    }
+    return { success: true, formatted_message: text, results };
+}
+
+/**
  * Initialize Baileys WhatsApp Socket
  */
 async function initWhatsApp() {
@@ -748,6 +784,7 @@ module.exports = {
     sendWhatsAppTradeAlert,
     sendWhatsAppSetupFormingAlert,
     sendWhatsAppApproachingZoneAlert,
+    sendWhatsAppBreakevenAlert,
     sendTestWhatsAppAlert,
     updateWhatsAppConfig,
     resetWhatsAppConnection,
