@@ -19,6 +19,7 @@ const pino = require('pino');
 const QRCode = require('qrcode');
 const path = require('path');
 const fs = require('fs');
+const { usePostgresAuthState, hasPostgresAuthConfig } = require('./whatsapp_pg_auth');
 
 const AUTH_DIR = path.join(__dirname, '../auth_info_baileys');
 const SETTINGS_FILE = path.join(__dirname, '../whatsapp_settings.json');
@@ -80,6 +81,10 @@ let latestRawQR = null;
 let isConnected = false;
 let connectedUser = null;
 let connectionStatusText = 'Initializing WhatsApp engine...';
+let storageMode = hasPostgresAuthConfig() ? 'postgres' : 'local_ephemeral';
+let isInitializing = false;
+let reconnectTimer = null;
+let clearPgSessionFn = null;
 const alertHistory = [];
 const sentSignatures = new Map(); // signature_stage -> timestamp
 const outboundQueue = []; // In-memory queue for alerts during socket handshake/reconnect
@@ -509,15 +514,54 @@ async function sendWhatsAppTradeAlert(tradeData, config = {}) {
  * Initialize Baileys WhatsApp Socket
  */
 async function initWhatsApp() {
+    if (isInitializing) return;
+    isInitializing = true;
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
     try {
-        if (!fs.existsSync(AUTH_DIR)) {
-            fs.mkdirSync(AUTH_DIR, { recursive: true });
+        // Cleanly tear down any superseded socket before re-initializing
+        if (waSocket) {
+            try {
+                waSocket.ev.removeAllListeners();
+                waSocket.end(undefined);
+            } catch (_) {}
+            waSocket = null;
         }
 
-        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+        let state;
+        let saveCreds;
+
+        if (hasPostgresAuthConfig()) {
+            try {
+                const pgAuth = await usePostgresAuthState('delta_24_7_trader');
+                state = pgAuth.state;
+                saveCreds = pgAuth.saveCreds;
+                clearPgSessionFn = pgAuth.clearAll;
+                storageMode = 'postgres';
+                console.log('[WhatsApp Auth] Using persistent Supabase PostgreSQL session store.');
+            } catch (pgErr) {
+                console.error('[WhatsApp Auth] Postgres store failed, falling back to local files:', pgErr.message);
+                storageMode = 'local_ephemeral';
+            }
+        }
+
+        if (!state) {
+            if (!fs.existsSync(AUTH_DIR)) {
+                fs.mkdirSync(AUTH_DIR, { recursive: true });
+            }
+            const fileAuth = await useMultiFileAuthState(AUTH_DIR);
+            state = fileAuth.state;
+            saveCreds = fileAuth.saveCreds;
+            clearPgSessionFn = null;
+            storageMode = 'local_ephemeral';
+        }
+
         const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307] }));
 
-        waSocket = makeWASocket({
+        const sock = makeWASocket({
             version,
             auth: state,
             printQRInTerminal: false,
@@ -526,10 +570,12 @@ async function initWhatsApp() {
             logger: pino({ level: 'silent' }),
             browser: ['Delta Trader 24/7', 'Chrome', '1.0.0']
         });
+        waSocket = sock;
 
-        waSocket.ev.on('creds.update', saveCreds);
+        sock.ev.on('creds.update', saveCreds);
 
-        waSocket.ev.on('connection.update', async (update) => {
+        sock.ev.on('connection.update', async (update) => {
+            if (sock !== waSocket) return; // Ignore events from closed superseded sockets
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
@@ -539,7 +585,7 @@ async function initWhatsApp() {
                     connectionStatusText = 'Waiting for QR scan... Open WhatsApp -> Linked Devices -> Link a Device';
                     console.log(`\n[WhatsApp] ══════════════════════════════════════════════════`);
                     console.log(`[WhatsApp] 📱 SCAN QR CODE TO LINK WHATSAPP:`);
-                    console.log(`[WhatsApp] View QR in browser dashboard at: http://localhost:5050`);
+                    console.log(`[WhatsApp] View QR in dashboard -> WhatsApp Triggers`);
                     console.log(`[WhatsApp] ══════════════════════════════════════════════════\n`);
                 } catch(qrErr) {
                     console.error('[WhatsApp] QR generation error:', qrErr.message);
@@ -553,27 +599,38 @@ async function initWhatsApp() {
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
                 
                 connectionStatusText = `Disconnected (${statusCode || 'Unknown'}). ${shouldReconnect ? 'Reconnecting...' : 'Logged out.'}`;
-                console.log(`[WhatsApp] Connection closed. Should reconnect: ${shouldReconnect}`);
+                console.log(`[WhatsApp] Connection closed (${statusCode || 'Unknown'}). Should reconnect: ${shouldReconnect}`);
 
                 if (shouldReconnect) {
-                    setTimeout(initWhatsApp, 4000);
+                    const delay = statusCode === 408 ? 8000 : 4000;
+                    if (!reconnectTimer) {
+                        reconnectTimer = setTimeout(() => {
+                            reconnectTimer = null;
+                            initWhatsApp();
+                        }, delay);
+                    }
                 } else {
-                    console.log('[WhatsApp] Logged out from WhatsApp. Clear auth_info_baileys to re-scan.');
+                    console.log('[WhatsApp] Logged out from WhatsApp. Clearing stored auth to generate fresh QR...');
                     try {
+                        if (clearPgSessionFn) await clearPgSessionFn();
                         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
                     } catch(e) {}
-                    setTimeout(initWhatsApp, 2000);
+                    if (!reconnectTimer) {
+                        reconnectTimer = setTimeout(() => {
+                            reconnectTimer = null;
+                            initWhatsApp();
+                        }, 2000);
+                    }
                 }
             } else if (connection === 'open') {
                 isConnected = true;
                 latestQRDataUrl = null;
                 latestRawQR = null;
-                connectedUser = waSocket.user?.id ? waSocket.user.id.split(':')[0] : 'Linked';
+                connectedUser = sock.user?.id ? sock.user.id.split(':')[0] : 'Linked';
                 connectionStatusText = `Connected as +${connectedUser}`;
-                console.log(`\n[WhatsApp] ✅ CONNECTED SUCCESSFULLY! Linked to WhatsApp account +${connectedUser}`);
-                console.log(`[WhatsApp] 🚀 Automatic Trade Alerts are ACTIVE for 8855964895 and 9022713613.\n`);
+                console.log(`\n[WhatsApp] ✅ CONNECTED SUCCESSFULLY! Linked to WhatsApp account +${connectedUser} (${storageMode})`);
+                console.log(`[WhatsApp] 🚀 Automatic Trade Alerts are ACTIVE.\n`);
 
-                // Instantly flush any waiting queued alerts upon connection
                 flushOutboundQueue().catch(err => {
                     console.error('[WhatsApp] Initial queue flush error:', err.message);
                 });
@@ -583,7 +640,14 @@ async function initWhatsApp() {
     } catch(err) {
         console.error('[WhatsApp] Initialization error:', err.message);
         connectionStatusText = 'Error initializing: ' + err.message;
-        setTimeout(initWhatsApp, 10000);
+        if (!reconnectTimer) {
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                initWhatsApp();
+            }, 10000);
+        }
+    } finally {
+        isInitializing = false;
     }
 }
 
@@ -638,8 +702,15 @@ function updateWhatsAppConfig(patch = {}) {
 
 async function resetWhatsAppConnection() {
     try {
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
         if (waSocket) {
-            try { waSocket.end(undefined); } catch (_) {}
+            try {
+                waSocket.ev.removeAllListeners();
+                waSocket.end(undefined);
+            } catch (_) {}
             waSocket = null;
         }
         isConnected = false;
@@ -648,6 +719,7 @@ async function resetWhatsAppConnection() {
         connectedUser = null;
         connectionStatusText = 'Generating fresh QR code...';
         try {
+            if (clearPgSessionFn) await clearPgSessionFn();
             fs.rmSync(AUTH_DIR, { recursive: true, force: true });
         } catch (_) {}
         setTimeout(initWhatsApp, 500);
@@ -662,6 +734,7 @@ function getWhatsAppStatus() {
         is_connected: isConnected,
         connected_user: connectedUser,
         status_text: connectionStatusText,
+        storage_mode: storageMode,
         qr_code: latestQRDataUrl,
         recipients: activeRecipients,
         triggers: triggerSettings,
