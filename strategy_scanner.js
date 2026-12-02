@@ -1084,6 +1084,7 @@ class StrategyScanner {
             scanIntervalSeconds: Math.round(this.intervalMs / 1000),
             livePrices: livePricesObj,
             assetSummaries,
+            lastSignal: this.latestStatus.lastSignal || null,
             symbols: this.symbols,
             logs: this.logs.slice(0, 40)
         };
