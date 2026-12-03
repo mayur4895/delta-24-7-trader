@@ -172,10 +172,119 @@ async function sendOrQueueMessage(recipient, text, alertType = 'ALERT') {
     }
 }
 
+function isForexAssetSymbol(sym) {
+    const clean = String(sym || '').toUpperCase().replace(/[^A-Z]/g, '');
+    return clean === 'XAUUSD' || clean === 'XAGUSD';
+}
+
+function getForexLabelMeta(sym) {
+    const clean = String(sym || '').toUpperCase().replace(/[^A-Z]/g, '');
+    if (clean === 'XAUUSD') {
+        return {
+            pair: 'XAU/USD (Real Gold)',
+            feed: 'COMEX Gold (GC=F) • OANDA Spot Ref'
+        };
+    }
+    return {
+        pair: 'XAG/USD (Real Silver)',
+        feed: 'COMEX Silver (SI=F) • OANDA Spot Ref'
+    };
+}
+
+function getCurrentIstTimestamp(rawTime = null) {
+    let dt = new Date();
+    if (rawTime) {
+        const parsed = new Date(rawTime);
+        if (!isNaN(parsed.getTime())) dt = parsed;
+    }
+    return (
+        dt.toLocaleString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: true
+        }) + ' IST'
+    );
+}
+
+/**
+ * Dedicated Forex / COMEX message formatter (XAUUSD & XAGUSD - Alert Only, NO Auto-Trade)
+ */
+function formatForexMessage(payload, stage = 'TRIGGERED') {
+    const rawSymbol = payload.symbol || 'XAUUSD';
+    const meta = getForexLabelMeta(rawSymbol);
+    const side = String(payload.direction || payload.side || 'BUY').toUpperCase();
+    const isLong = side === 'BUY' || side === 'LONG';
+    const directionEmoji = isLong ? '🟢 BUY / LONG' : '🔴 SELL / SHORT';
+    const directionPlain = isLong ? 'LONG' : 'SHORT';
+
+    const tradeCategory = payload.tradeCategory || payload.trade_category || '🎯 INTRADAY';
+    const expectedDuration = payload.expectedDuration || payload.expected_duration || '~2 to 8 Hours';
+    const entry = payload.entry_price || payload.entryLimit || payload.entry || 'N/A';
+    const sl = payload.stop_loss || payload.sl || 'N/A';
+    const tp = payload.take_profit || payload.tp || 'N/A';
+    const currentPrice = payload.currentPrice || payload.livePrice || 'N/A';
+    const spotRef = payload.spotReferencePrice ? `$${payload.spotReferencePrice}` : null;
+    const distPct = payload.distancePct !== undefined ? payload.distancePct : (payload.distPct || '');
+    const timeIst = getCurrentIstTimestamp(payload.entry_time || payload.time);
+
+    let header = `🪙 *FOREX / COMEX SIGNAL TRIGGERED (NO AUTO-TRADE)*`;
+    let actionNote = `Action: *Take manually in Forex/CFD account if desired. Delta Auto-Trade is DISABLED for ${rawSymbol}.*`;
+
+    if (stage === 'FORMED') {
+        header = `🏛️ *FOREX WATCHLIST [ALERT ONLY]: Setup Formed*`;
+        actionNote = `Status: *${isLong ? '⏳ Fresh Demand Zone — Waiting for Pullback' : '⏳ Fresh Supply Zone — Waiting for Rally'}*`;
+    } else if (stage === 'APPROACHING') {
+        header = `⚡ *FOREX PRE-ALERT [ALERT ONLY]: Approaching Zone*`;
+        actionNote = `Action: *Price is within 0.05% of entry (${distPct}% away). Prepare Forex limit/entry manually.*`;
+    }
+
+    const spotLine = spotRef ? `\n• Spot Ref (OANDA/FX): *${spotRef}*` : '';
+    const distLine = stage !== 'TRIGGERED' && distPct !== '' ? ` (${distPct}% to zone)` : '';
+
+    const message = `${header}
+
+• Pair: *${meta.pair}*
+• Data Source: *${meta.feed}*
+• Trade Category: *${tradeCategory}*
+• Expected Duration: *${expectedDuration}*
+• Direction: *${directionEmoji}*
+• Entry Price: *$${entry}*
+• Stop Loss (1R): *$${sl}*
+• Take Profit (3R): *$${tp}*
+• Target RRR: *1:3 (Move SL to +0.1R at +1R)*
+• Live COMEX Price: *$${currentPrice}*${distLine}${spotLine}
+• Execution Mode: *📢 SIGNAL ALERT ONLY (No Auto-Order)*
+• ${actionNote}
+• Time: *${timeIst}*`;
+
+    return {
+        text: message,
+        symbol: rawSymbol,
+        tradeCategory,
+        expectedDuration,
+        direction: directionPlain,
+        directionEmoji,
+        entry,
+        sl,
+        tp,
+        currentPrice,
+        distPct,
+        timeIst
+    };
+}
+
 /**
  * Format Stage 1: Setup Formed (Fresh Zone Discovered)
  */
 function formatSetupFormingMessage(setup) {
+    if (setup.isForexSignal || isForexAssetSymbol(setup.symbol)) {
+        return formatForexMessage(setup, 'FORMED');
+    }
     const symbol = setup.symbol || 'XRPUSD';
     const side = String(setup.direction || setup.side || 'BUY').toUpperCase();
     const isLong = side === 'BUY' || side === 'LONG';
@@ -239,6 +348,9 @@ function formatSetupFormingMessage(setup) {
  * Format Stage 2: Approaching Entry Zone (1-2 Min Warning)
  */
 function formatApproachingZoneMessage(setup) {
+    if (setup.isForexSignal || isForexAssetSymbol(setup.symbol)) {
+        return formatForexMessage(setup, 'APPROACHING');
+    }
     const symbol = setup.symbol || 'XRPUSD';
     const side = String(setup.direction || setup.side || 'BUY').toUpperCase();
     const isLong = side === 'BUY' || side === 'LONG';
@@ -700,17 +812,92 @@ async function initWhatsApp() {
 }
 
 /**
+ * Send Stage 3 Forex Signal Alert (Alert-Only: Never executes on Delta)
+ */
+async function sendWhatsAppForexAlert(signalData, config = {}) {
+    const isTestAlert = Boolean(config && config.force);
+    if (!isTestAlert && (!triggerSettings.enabled || !triggerSettings.stage3_execution)) {
+        return { skipped: true, reason: 'Stage 3 alert disabled in WhatsApp trigger settings' };
+    }
+
+    const formatted = formatForexMessage(signalData, 'TRIGGERED');
+    const symbol = signalData.symbol || 'XAUUSD';
+    const entry = signalData.entry_price || signalData.entryLimit || signalData.entry || 'N/A';
+    const sl = signalData.stop_loss || signalData.sl || 'N/A';
+    const side = (signalData.direction || signalData.side || 'BUY').toUpperCase();
+
+    if (!isTestAlert) {
+        const signature = `FOREX_${symbol}_${side}_${entry}_${sl}_TRIGGERED`;
+        const lastSent = sentSignatures.get(signature);
+        const now = Date.now();
+        if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
+            return { skipped: true, reason: 'Forex signal alert already delivered' };
+        }
+        sentSignatures.set(signature, now);
+    }
+
+    console.log(`\n[WhatsApp Notifier] ══════════════════════════════════════════`);
+    console.log(`[WhatsApp Notifier] 🪙 FOREX ALERT ONLY (${formatted.symbol}) — No Auto-Trade...`);
+
+    const results = [];
+    for (const r of activeRecipients.filter(x => x.enabled !== false)) {
+        const res = await sendOrQueueMessage(r, formatted.text, 'Forex Spot/COMEX Signal Alert');
+        results.push(res);
+    }
+
+    alertHistory.unshift({
+        id: 'wa_fx_' + Date.now(),
+        timestamp: new Date().toISOString(),
+        type: isTestAlert ? 'FOREX_TEST_ALERT' : 'FOREX_SIGNAL_ONLY',
+        trade: formatted,
+        results
+    });
+    if (alertHistory.length > 50) alertHistory.pop();
+
+    console.log(`[WhatsApp Notifier] ══════════════════════════════════════════\n`);
+
+    return {
+        success: results.some(r => r.success),
+        is_connected: isConnected,
+        formatted_message: formatted.text,
+        recipients: results
+    };
+}
+
+/**
  * Send a quick test WhatsApp alert
  */
 async function sendTestWhatsAppAlert(customSymbol = 'PAXGUSD') {
-    const isGold = (customSymbol || '').includes('PAXG') || (customSymbol || '').includes('XAU') || (customSymbol || '').includes('GOLD');
+    const clean = String(customSymbol || 'PAXGUSD').toUpperCase();
+    if (isForexAssetSymbol(clean)) {
+        const isGoldFx = clean === 'XAUUSD';
+        return await sendWhatsAppForexAlert(
+            {
+                symbol: clean,
+                side: 'BUY',
+                direction: 'LONG',
+                tradeCategory: '⚡ SCALPING',
+                expectedDuration: '~15 to 45 Minutes',
+                entry_price: isGoldFx ? 3764.2 : 46.25,
+                stop_loss: isGoldFx ? 3756.4 : 45.95,
+                take_profit: isGoldFx ? 3787.6 : 47.15,
+                livePrice: isGoldFx ? 3764.9 : 46.37,
+                spotReferencePrice: isGoldFx ? 3744.5 : 46.27,
+                isForexSignal: true
+            },
+            { force: true }
+        );
+    }
+
+    const isGold = clean.includes('PAXG') || clean.includes('GOLD');
+    const isSilver = clean.includes('SLV');
     const testTrade = {
-        symbol: isGold ? '🪙 Gold (PAXGUSD)' : (customSymbol || 'Ripple (XRPUSD)'),
+        symbol: isGold ? '🪙 Gold (PAXGUSD)' : isSilver ? '🥈 Silver (SLVONUSD)' : clean || 'Ripple (XRPUSD)',
         side: 'BUY',
         direction: 'LONG',
-        entry_price: isGold ? 3572.50 : 0.9008,
-        stop_loss: isGold ? 3564.75 : 0.8889,
-        take_profit: isGold ? 3595.75 : 0.9365,
+        entry_price: isGold ? 3727.4 : isSilver ? 41.93 : 0.9008,
+        stop_loss: isGold ? 3715.2 : isSilver ? 41.65 : 0.8889,
+        take_profit: isGold ? 3764.0 : isSilver ? 42.77 : 0.9365,
         rrr: '1:3',
         capital_risk_percent: '5%',
         order_type: 'Market'
@@ -794,6 +981,7 @@ function getWhatsAppStatus() {
 module.exports = {
     initWhatsApp,
     sendWhatsAppTradeAlert,
+    sendWhatsAppForexAlert,
     sendWhatsAppSetupFormingAlert,
     sendWhatsAppApproachingZoneAlert,
     sendWhatsAppBreakevenAlert,
@@ -803,6 +991,7 @@ module.exports = {
     getWhatsAppStatus,
     flushOutboundQueue,
     formatTradeAlertMessage,
+    formatForexMessage,
     formatSetupFormingMessage,
     formatApproachingZoneMessage,
     DEFAULT_RECIPIENTS

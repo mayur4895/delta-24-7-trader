@@ -33,17 +33,31 @@ const {
     sendWhatsAppSetupFormingAlert, 
     sendWhatsAppApproachingZoneAlert, 
     sendWhatsAppTradeAlert,
+    sendWhatsAppForexAlert,
     sendWhatsAppBreakevenAlert
 } = require('./modules/whatsapp_notifier');
+const {
+    isForexAnalysisSymbol,
+    fetchForexAnalysisCandles,
+    fetchForexLiveSnapshot
+} = require('./modules/forex_feed');
 
 class StrategyScanner {
     constructor(options = {}) {
-        const rawSymbols = options.symbols || (options.symbol ? [options.symbol] : (process.env.SCAN_SYMBOLS ? process.env.SCAN_SYMBOLS.split(',') : ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'SLVONUSD']));
-        this.symbols = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s !== 'SOLUSD');
+        const defaultSyms = ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'SLVONUSD', 'XAUUSD', 'XAGUSD'];
+        const rawSymbols = options.symbols || (options.symbol ? [options.symbol] : (process.env.SCAN_SYMBOLS ? process.env.SCAN_SYMBOLS.split(',') : defaultSyms));
+        const normalized = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s && s !== 'SOLUSD');
+        if (!options.symbol && process.env.DISABLE_FOREX_ALERTS !== 'true') {
+            for (const fx of ['XAUUSD', 'XAGUSD']) {
+                if (!normalized.includes(fx)) normalized.push(fx);
+            }
+        }
+        this.symbols = normalized;
         this.symbol = this.symbols[0] || 'BTCUSD';
         this.intervalMs = options.intervalMs || 60 * 1000; // Check every 60s for new candle
         this.isRunning = false;
         this.timer = null;
+        this.forexTimer = null;
         this.activeZones = [];
         this.logs = [];
         this.symbolStatuses = new Map();
@@ -53,7 +67,8 @@ class StrategyScanner {
         this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
         this.trackedPositions = new Map(); // symbol -> array of active open positions for +1R breakeven lock
         this.breakevenLocks = new Set(); // orderId lock while modifying SL to breakeven
-        this.livePrices = new Map(); // symbol -> latest real-time WebSocket price
+        this.livePrices = new Map(); // symbol -> latest real-time WebSocket / COMEX price
+        this.forexSpotPrices = new Map(); // symbol -> OANDA/Swissquote institutional spot quote reference
         this.executionAuditLogs = []; // in-memory history of EXECUTED + REJECTED auto-trade attempts
         this.lastBalanceCheck = {
             checkedAt: null,
@@ -95,15 +110,19 @@ class StrategyScanner {
     }
 
     /**
-     * Fetch historical candles from Delta Exchange India
+     * Fetch historical candles from Delta Exchange India (or COMEX Futures for XAUUSD / XAGUSD)
      * resolutions: '15' (15m Scalping), '60' (1h Intraday), '240' (4h Swing)
      */
-    fetchDeltaCandles(symbol = this.symbol, resolution = '15', lookbackDays = null) {
+    async fetchDeltaCandles(symbol = this.symbol, resolution = '15', lookbackDays = null) {
+        const symUpper = (symbol || '').toUpperCase();
+        if (isForexAnalysisSymbol(symUpper)) {
+            return await fetchForexAnalysisCandles(symUpper, resolution);
+        }
+
         return new Promise((resolve, reject) => {
-            const symUpper = (symbol || '').toUpperCase();
-            let deltaSymbol = symbol;
-            if (symUpper === 'XAUUSD' || symUpper === 'GOLD' || symUpper === 'XAU') deltaSymbol = 'PAXGUSD';
-            if (symUpper === 'XAGUSD' || symUpper === 'SILVER' || symUpper === 'SLV') deltaSymbol = 'SLVONUSD';
+            const deltaSymbol = symUpper === 'GOLD' || symUpper === 'XAU'
+                ? 'PAXGUSD'
+                : (symUpper === 'SILVER' || symUpper === 'SLV' ? 'SLVONUSD' : symUpper);
             const now = Math.floor(Date.now() / 1000);
             const days = lookbackDays || (resolution === '240' ? 30 : (resolution === '60' ? 14 : 4));
             const from = now - (days * 86400);
@@ -397,8 +416,14 @@ class StrategyScanner {
             simpleExplanation = `${tfLabel} Trend is ${trend} (50/200 EMA aligned). Market consolidating without a fresh unmitigated >= 1.5x ATR institutional zone.`;
         }
 
+        const isForex = isForexAnalysisSymbol(targetSymbol);
+        const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(targetSymbol.toUpperCase()) || null) : null;
+
         return {
             symbol: targetSymbol,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'COMEX + OANDA Spot Ref' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
             timeframe: tfLabel,
             resolution: resolution,
             livePrice: currentPrice,
@@ -751,9 +776,15 @@ class StrategyScanner {
         const isNewBar = analysis.candleTime !== lastBar;
         this.lastBarTimes.set(sym, analysis.candleTime);
 
+        const isForex = isForexAnalysisSymbol(sym);
+        const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(sym) || null) : null;
+
         const statusObj = {
             running: this.isRunning,
             symbol: sym,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'COMEX + OANDA Spot Ref' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
             lastScanTime: timestampStr,
             lastBarTime: analysis.candleTime,
             candleClose: analysis.candleClose,
@@ -780,7 +811,8 @@ class StrategyScanner {
         }
 
         if (isNewBar || analysis.setupStatus === 'READY_FOR_EXECUTION' || (analysis.targetZone && Math.abs(analysis.targetZone.distancePct || 999) <= 1.0)) {
-            this.logMessage(`[SCAN - ${sym}] [${analysis.timeframe || '15M'} ${analysis.tradeCategory || '⚡ SCALPING'}] Live: $${analysis.livePrice} | Close: $${analysis.candleClose} | Trend: ${analysis.trend === 'BULLISH' ? '🟢 BULLISH' : '🔴 BEARISH'}`);
+            const tag = isForex ? 'FOREX ANALYSIS ONLY' : 'SCAN';
+            this.logMessage(`[${tag} - ${sym}] [${analysis.timeframe || '15M'} ${analysis.tradeCategory || '⚡ SCALPING'}] COMEX: $${analysis.livePrice}${spotRef ? ` | Spot: $${spotRef}` : ''} | Close: $${analysis.candleClose} | Trend: ${analysis.trend === 'BULLISH' ? '🟢 BULLISH' : '🔴 BEARISH'}`);
         }
 
         if (analysis.setupStatus === 'READY_FOR_EXECUTION' && analysis.targetZone) {
@@ -804,6 +836,8 @@ class StrategyScanner {
                     try {
                         await sendWhatsAppApproachingZoneAlert({
                             symbol: sym,
+                            isForexSignal: isForex,
+                            spotReferencePrice: spotRef,
                             side: analysis.targetZone.side,
                             direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
                             tradeCategory: analysis.targetZone.tradeCategory,
@@ -829,6 +863,8 @@ class StrategyScanner {
                     try {
                         await sendWhatsAppSetupFormingAlert({
                             symbol: sym,
+                            isForexSignal: isForex,
+                            spotReferencePrice: spotRef,
                             side: analysis.targetZone.side,
                             direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
                             tradeCategory: analysis.targetZone.tradeCategory,
@@ -875,6 +911,42 @@ class StrategyScanner {
         this.executedZones.set(zoneKey, nowMs);
 
         try {
+            // FOREX / COMEX ASSETS (XAUUSD & XAGUSD): Strictly ALERT-ONLY — NEVER auto-execute on Delta Exchange!
+            if (isForexAnalysisSymbol(sym)) {
+                const execAlertKey = `${zoneKey}_EXECUTED`;
+                const lastExec = this.alertedZones.get(execAlertKey);
+                const canAlert = !lastExec || (nowMs - lastExec) > (12 * 60 * 60 * 1000);
+                const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(sym) || null) : null;
+
+                this.logMessage(`🪙 [FOREX SIGNAL TRIGGERED - ${sym}] ${zone.type} @ $${zone.entryLimit} (Live COMEX: $${triggerPrice}${spotRef ? ` | Spot: $${spotRef}` : ''}) — ALERT ONLY (No Delta Auto-Trade).`);
+
+                this.latestStatus.lastSignal = {
+                    time: new Date().toISOString(),
+                    symbol: sym,
+                    zone,
+                    result: { verdict: 'FOREX_ALERT_ONLY', reject_reason: null }
+                };
+
+                if (canAlert) {
+                    this.alertedZones.set(execAlertKey, nowMs);
+                    await sendWhatsAppForexAlert({
+                        symbol: sym,
+                        side: zone.side,
+                        direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
+                        tradeCategory: zone.tradeCategory,
+                        expectedDuration: zone.expectedDuration,
+                        entry_price: triggerPrice,
+                        stop_loss: zone.sl,
+                        take_profit: zone.tp,
+                        livePrice: triggerPrice,
+                        spotReferencePrice: spotRef,
+                        entry_time: new Date().toISOString(),
+                        isForexSignal: true
+                    }).catch(() => {});
+                }
+                return;
+            }
+
             const config = loadConfig();
             const customRiskPct = Number(config.risk?.capital_risk_percent || 5.0);
             const maxLevCap = Number(config.risk?.max_leverage_cap || 50);
@@ -1062,11 +1134,37 @@ class StrategyScanner {
     }
 
     /**
+     * Poll live COMEX + OANDA Spot quotes for XAUUSD / XAGUSD (Alert-Only Analysis Assets)
+     */
+    async pollForexQuotes() {
+        const forexSyms = this.symbols.filter(s => isForexAnalysisSymbol(s));
+        if (forexSyms.length === 0) return;
+
+        for (const sym of forexSyms) {
+            try {
+                const snap = await fetchForexLiveSnapshot(sym);
+                if (!snap) continue;
+                if (snap.spotPrice) {
+                    this.forexSpotPrices.set(sym, snap.spotPrice);
+                    const cached = this.symbolStatuses.get(sym);
+                    if (cached) cached.spotReferencePrice = snap.spotPrice;
+                }
+                const feedPrice = snap.comexPrice || snap.spotPrice;
+                if (Number.isFinite(feedPrice) && feedPrice > 0) {
+                    this.handleLiveTick(sym, feedPrice);
+                }
+            } catch (_) {}
+        }
+    }
+
+    /**
      * Real-Time WebSocket Ticker Stream (wss://socket.india.delta.exchange)
      * Evaluates active setups and triggers execution with <1s latency the instant a level is hit.
      */
     startWebSocket() {
         if (!this.isRunning) return;
+        const deltaWsSymbols = this.symbols.filter(s => !isForexAnalysisSymbol(s));
+        if (deltaWsSymbols.length === 0) return;
         if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
             return;
         }
@@ -1078,11 +1176,11 @@ class StrategyScanner {
             ws.on('open', () => {
                 this.wsConnected = true;
                 this.latestStatus.wsConnected = true;
-                this.logMessage(`⚡ [REAL-TIME WS CONNECTED] Streaming live v2/ticker for: ${this.symbols.join(', ')}`);
+                this.logMessage(`⚡ [REAL-TIME WS CONNECTED] Streaming live v2/ticker for: ${deltaWsSymbols.join(', ')}`);
                 ws.send(JSON.stringify({
                     type: 'subscribe',
                     payload: {
-                        channels: [{ name: 'v2/ticker', symbols: this.symbols }]
+                        channels: [{ name: 'v2/ticker', symbols: deltaWsSymbols }]
                     }
                 }));
 
@@ -1158,8 +1256,10 @@ class StrategyScanner {
         this.livePrices.set(sym, livePrice);
         this.wsLastTickAt = new Date().toISOString();
 
-        // Check live +1R Breakeven Profit Lock even between 60s REST polls
-        this.checkPositionBreakevenOnTick(sym, livePrice).catch(() => {});
+        // Check live +1R Breakeven Profit Lock even between 60s REST polls (Delta Exchange assets only)
+        if (!isForexAnalysisSymbol(sym)) {
+            this.checkPositionBreakevenOnTick(sym, livePrice).catch(() => {});
+        }
 
         const cached = this.symbolStatuses.get(sym);
         if (!cached) return;
@@ -1222,6 +1322,8 @@ class StrategyScanner {
                         this.alertedZones.set(approachingKey, nowMs);
                         sendWhatsAppApproachingZoneAlert({
                             symbol: sym,
+                            isForexSignal: isForexAnalysisSymbol(sym),
+                            spotReferencePrice: this.forexSpotPrices ? (this.forexSpotPrices.get(sym) || null) : null,
                             side: z.side,
                             direction: z.side === 'BUY' ? 'LONG' : 'SHORT',
                             tradeCategory: z.tradeCategory,
@@ -1286,7 +1388,7 @@ class StrategyScanner {
     getStatus(symbol) {
         let baseStatus = this.latestStatus;
         if (symbol) {
-            const clean = symbol.toUpperCase().replace('XAUUSD', 'PAXGUSD').replace('GOLD', 'PAXGUSD');
+            const clean = symbol.toUpperCase().replace('GOLD', 'PAXGUSD').replace('SILVER', 'SLVONUSD');
             if (this.symbolStatuses.has(clean)) {
                 baseStatus = this.symbolStatuses.get(clean);
             }
@@ -1294,10 +1396,18 @@ class StrategyScanner {
         const livePricesObj = {};
         for (const [k, v] of this.livePrices.entries()) livePricesObj[k] = v;
 
+        const forexSpotPricesObj = {};
+        if (this.forexSpotPrices) {
+            for (const [k, v] of this.forexSpotPrices.entries()) forexSpotPricesObj[k] = v;
+        }
+
         const assetSummaries = {};
         for (const [sym, st] of this.symbolStatuses.entries()) {
             assetSummaries[sym] = {
                 symbol: sym,
+                isAlertOnly: Boolean(st.isAlertOnly || isForexAnalysisSymbol(sym)),
+                feedSource: st.feedSource || (isForexAnalysisSymbol(sym) ? 'COMEX + OANDA Spot Ref' : 'Delta Exchange India'),
+                spotReferencePrice: st.spotReferencePrice || forexSpotPricesObj[sym] || null,
                 livePrice: st.livePrice,
                 trend: st.trend,
                 setupStatus: st.setupStatus,
@@ -1311,6 +1421,25 @@ class StrategyScanner {
         const assetReadiness = this.symbols.map((sym) => {
             const st = this.symbolStatuses.get(sym);
             const liveP = this.livePrices.get(sym) || st?.livePrice || 0;
+            const isForex = isForexAnalysisSymbol(sym);
+
+            if (isForex) {
+                return {
+                    symbol: sym,
+                    livePrice: liveP || null,
+                    spotReferencePrice: forexSpotPricesObj[sym] || st?.spotReferencePrice || null,
+                    contractMultiplier: null,
+                    maxLeverage: null,
+                    notionalUsd: null,
+                    minMarginUsd: null,
+                    alertOnly: true,
+                    autoExecReady: false,
+                    blocker: 'FOREX_ALERT_ONLY',
+                    setupStatus: st?.setupStatus || 'SCANNING',
+                    trend: st?.trend || 'NEUTRAL'
+                };
+            }
+
             const mult = getContractMultiplier(sym);
             const maxLev = (maxExchangeLeverage && maxExchangeLeverage[sym]) ? maxExchangeLeverage[sym] : 50;
             const notionalUsd = liveP > 0 ? parseFloat((liveP * mult).toFixed(2)) : null;
@@ -1335,6 +1464,7 @@ class StrategyScanner {
                 maxLeverage: maxLev,
                 notionalUsd,
                 minMarginUsd,
+                alertOnly: false,
                 autoExecReady: accountOk && autoExecuteEnabled && canAfford,
                 blocker,
                 setupStatus: st?.setupStatus || 'SCANNING',
@@ -1350,6 +1480,7 @@ class StrategyScanner {
             executionMode: 'REALTIME_WS_60S_CANDLES',
             scanIntervalSeconds: Math.round(this.intervalMs / 1000),
             livePrices: livePricesObj,
+            forexSpotPrices: forexSpotPricesObj,
             assetSummaries,
             assetReadiness,
             accountHealth: this.lastBalanceCheck,
@@ -1367,8 +1498,10 @@ class StrategyScanner {
         this.logMessage(`🚀 [24/7 MULTI-ASSET SCANNER STARTED] Monitoring: ${this.symbols.join(', ')} (Real-Time WS + ${this.intervalMs / 1000}s Candles)`);
 
         this.loadExecutionAuditLogs().catch(() => {});
+        this.pollForexQuotes().catch(() => {});
         this.scanOnce();
         this.timer = setInterval(() => this.scanOnce(), this.intervalMs);
+        this.forexTimer = setInterval(() => this.pollForexQuotes().catch(() => {}), 20000);
         this.startWebSocket();
     }
 
@@ -1376,6 +1509,10 @@ class StrategyScanner {
         if (this.timer) {
             clearInterval(this.timer);
             this.timer = null;
+        }
+        if (this.forexTimer) {
+            clearInterval(this.forexTimer);
+            this.forexTimer = null;
         }
         this.stopWebSocket();
         this.isRunning = false;
