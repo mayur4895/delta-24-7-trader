@@ -170,5 +170,6 @@ async function usePostgresAuthState(sessionId = 'default') {
 
 module.exports = {
     usePostgresAuthState,
+    getPool,
     hasPostgresAuthConfig: () => Boolean(getDbConnectionString()),
 };

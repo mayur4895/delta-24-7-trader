@@ -32,9 +32,11 @@ const {
     formatTradeAlertMessage, 
     DEFAULT_RECIPIENTS 
 } = require('./modules/whatsapp_notifier');
+const { getPool } = require('./modules/whatsapp_pg_auth');
 
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 let activeScanner = null;
+let runtimeDeltaOverride = null; // Synced API credentials persisted in Postgres across Render restarts
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
 // Default Master Admin: Kmsl@1234
@@ -116,7 +118,158 @@ function loadConfig() {
     if (process.env.ACCESS_PIN) conf.access_pin = process.env.ACCESS_PIN;
     if (process.env.TOTP_SECRET) conf.totp_secret = process.env.TOTP_SECRET;
 
+    // Runtime Vault-synced Delta credentials take precedence over stale env/config keys
+    if (runtimeDeltaOverride && runtimeDeltaOverride.api_key && runtimeDeltaOverride.api_secret) {
+        conf.delta.api_key = runtimeDeltaOverride.api_key;
+        conf.delta.api_secret = runtimeDeltaOverride.api_secret;
+        if (runtimeDeltaOverride.environment) {
+            conf.delta.environment = runtimeDeltaOverride.environment;
+        }
+    }
+
     return conf;
+}
+
+async function ensureRuntimeConfigTable(pool) {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS public.delta_runtime_config (
+            id TEXT PRIMARY KEY,
+            api_key TEXT NOT NULL,
+            api_secret TEXT NOT NULL,
+            environment TEXT NOT NULL DEFAULT 'live_india',
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+    `);
+}
+
+function decryptVaultValueIfPossible(packed) {
+    const masterHex = process.env.APP_MASTER_ENCRYPTION_KEY;
+    if (!masterHex || masterHex.length !== 64 || !packed || !packed.includes(':')) return null;
+    try {
+        const [data, iv, tag] = packed.split(':');
+        const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(masterHex, 'hex'), Buffer.from(iv, 'hex'));
+        decipher.setAuthTag(Buffer.from(tag, 'hex'));
+        let out = decipher.update(data, 'hex', 'utf8');
+        out += decipher.final('utf8');
+        return out;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function loadRuntimeDeltaKeysFromDb() {
+    const pool = getPool();
+    if (!pool) return null;
+    try {
+        await ensureRuntimeConfigTable(pool);
+        const res = await pool.query(
+            'SELECT api_key, api_secret, environment FROM public.delta_runtime_config WHERE id = $1 LIMIT 1',
+            ['default']
+        );
+        if (res.rows.length > 0 && res.rows[0].api_key && res.rows[0].api_secret) {
+            runtimeDeltaOverride = {
+                api_key: res.rows[0].api_key,
+                api_secret: res.rows[0].api_secret,
+                environment: res.rows[0].environment || 'live_india'
+            };
+            console.log(`[Delta Bridge] Loaded persistent synced API key (${runtimeDeltaOverride.api_key.slice(0, 6)}...) from Postgres.`);
+            return runtimeDeltaOverride;
+        }
+
+        // Fallback: try reading directly from Next.js UserExchangeKey vault if APP_MASTER_ENCRYPTION_KEY is configured
+        const vaultRes = await pool.query(
+            'SELECT "encryptedApiKey", "encryptedApiSecret" FROM "UserExchangeKey" WHERE "isValid" = true ORDER BY "createdAt" DESC LIMIT 1'
+        );
+        if (vaultRes.rows.length > 0) {
+            const decKey = decryptVaultValueIfPossible(vaultRes.rows[0].encryptedApiKey);
+            const decSecret = decryptVaultValueIfPossible(vaultRes.rows[0].encryptedApiSecret);
+            if (decKey && decSecret) {
+                runtimeDeltaOverride = { api_key: decKey, api_secret: decSecret, environment: 'live_india' };
+                console.log(`[Delta Bridge] Loaded & decrypted Vault API key (${decKey.slice(0, 6)}...) from UserExchangeKey.`);
+                return runtimeDeltaOverride;
+            }
+        }
+    } catch (err) {
+        console.warn('[Delta Bridge] Could not load runtime keys from Postgres:', err.message);
+    }
+    return null;
+}
+
+async function saveRuntimeDeltaKeys(apiKey, apiSecret, environment = 'live_india') {
+    runtimeDeltaOverride = { api_key: apiKey, api_secret: apiSecret, environment };
+    try {
+        const fileConf = fs.existsSync(CONFIG_FILE) ? JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8')) : {};
+        fileConf.delta = { ...(fileConf.delta || {}), api_key: apiKey, api_secret: apiSecret, environment };
+        fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileConf, null, 2));
+    } catch (_) {}
+
+    const pool = getPool();
+    if (pool) {
+        try {
+            await ensureRuntimeConfigTable(pool);
+            await pool.query(
+                `INSERT INTO public.delta_runtime_config (id, api_key, api_secret, environment, updated_at)
+                 VALUES ($1, $2, $3, $4, NOW())
+                 ON CONFLICT (id) DO UPDATE SET api_key = EXCLUDED.api_key, api_secret = EXCLUDED.api_secret, environment = EXCLUDED.environment, updated_at = NOW()`,
+                ['default', apiKey, apiSecret, environment]
+            );
+        } catch (err) {
+            console.warn('[Delta Bridge] Failed persisting runtime keys to Postgres:', err.message);
+        }
+    }
+}
+
+async function recordExecutionAuditToDb(entry) {
+    const pool = getPool();
+    if (!pool) return null;
+    try {
+        const userRes = await pool.query('SELECT id FROM "User" ORDER BY "createdAt" ASC LIMIT 1');
+        if (!userRes.rows.length) return null;
+        const userId = userRes.rows[0].id;
+        const rowId = `bot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        await pool.query(
+            `INSERT INTO "TradeExecutionLog"
+             (id, "userId", symbol, side, "tradeCategory", "entryPrice", "stopLoss", "takeProfit", size, leverage, "deltaOrderId", status, "errorMessage", "createdAt")
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
+            [
+                rowId,
+                userId,
+                String(entry.symbol || 'UNKNOWN').toUpperCase(),
+                String(entry.side || 'BUY').toUpperCase(),
+                String(entry.tradeCategory || '🎯 INTRADAY'),
+                Number(entry.entryPrice) || 0,
+                Number(entry.stopLoss) || 0,
+                Number(entry.takeProfit) || 0,
+                Number(entry.size) || 1,
+                Number(entry.leverage) || 10,
+                entry.deltaOrderId ? String(entry.deltaOrderId) : null,
+                String(entry.status || 'REJECTED'),
+                entry.errorMessage ? String(entry.errorMessage).slice(0, 500) : null
+            ]
+        );
+        return rowId;
+    } catch (err) {
+        console.warn('[Delta Bridge] TradeExecutionLog DB insert warning:', err.message);
+        return null;
+    }
+}
+
+async function getRecentExecutionAuditFromDb(limit = 40) {
+    const pool = getPool();
+    if (!pool) return [];
+    try {
+        const res = await pool.query(
+            `SELECT id, symbol, side, "tradeCategory", "entryPrice", "stopLoss", "takeProfit", size, leverage, "deltaOrderId", status, "errorMessage", "createdAt"
+             FROM "TradeExecutionLog"
+             ORDER BY "createdAt" DESC
+             LIMIT $1`,
+            [Math.min(Math.max(1, Number(limit) || 40), 100)]
+        );
+        return res.rows;
+    } catch (err) {
+        console.warn('[Delta Bridge] TradeExecutionLog DB read warning:', err.message);
+        return [];
+    }
 }
 
 function getDeltaBaseUrl(environment) {
@@ -794,34 +947,40 @@ async function handleTradeSignal(signalData) {
             results.verdict = 'EXECUTED';
             results.order_id = orderRes.response?.result?.id || 'SUBMITTED';
 
-            // Automatic WhatsApp Alert to 8855964895 and 9022713613
-            try {
-                const waRes = await sendWhatsAppTradeAlert({
-                    symbol: signalData.symbol || 'XRPUSD',
-                    direction: (filterResult.trade_details.side === 'BUY' || signalData.side === 'BUY' || signalData.direction === 'LONG') ? 'LONG' : 'SHORT',
-                    side: filterResult.trade_details.side,
-                    tradeCategory: signalData.trade_category || filterResult.trade_details.trade_category || '🎯 INTRADAY',
-                    expectedDuration: signalData.expected_duration || filterResult.trade_details.expected_duration || '~2 to 8 Hours',
-                    trade_category: signalData.trade_category || filterResult.trade_details.trade_category || '🎯 INTRADAY',
-                    expected_duration: signalData.expected_duration || filterResult.trade_details.expected_duration || '~2 to 8 Hours',
-                    entry_price: filterResult.trade_details.entry_price,
-                    stop_loss: filterResult.trade_details.stop_loss,
-                    take_profit: filterResult.trade_details.take_profit,
-                    rrr: filterResult.trade_details.rrr || '1:3',
-                    size: filterResult.trade_details.size,
-                    capital_risk_percent: `${riskPct}%`,
-                    order_type: signalData.order_type === 'limit' ? 'Resting Limit' : 'Market',
-                    order_id: results.order_id,
-                    entry_time: orderRes.response?.result?.created_at || filterResult.trade_details.timestamp_utc || new Date().toISOString()
-                }, config);
-                results.whatsapp_alert = waRes;
-                console.log(`[Delta Bridge] Automatic WhatsApp alert triggered for ${signalData.symbol}`);
-            } catch(waErr) {
-                console.error('[Delta Bridge] WhatsApp alert trigger error:', waErr.message);
+            // Automatic WhatsApp Alert (skipped when caller dispatches unified Stage-3 alert)
+            if (!signalData.skip_whatsapp) {
+                try {
+                    const waRes = await sendWhatsAppTradeAlert({
+                        symbol: signalData.symbol || 'XRPUSD',
+                        direction: (filterResult.trade_details.side === 'BUY' || signalData.side === 'BUY' || signalData.direction === 'LONG') ? 'LONG' : 'SHORT',
+                        side: filterResult.trade_details.side,
+                        tradeCategory: signalData.trade_category || filterResult.trade_details.trade_category || '🎯 INTRADAY',
+                        expectedDuration: signalData.expected_duration || filterResult.trade_details.expected_duration || '~2 to 8 Hours',
+                        trade_category: signalData.trade_category || filterResult.trade_details.trade_category || '🎯 INTRADAY',
+                        expected_duration: signalData.expected_duration || filterResult.trade_details.expected_duration || '~2 to 8 Hours',
+                        entry_price: filterResult.trade_details.entry_price,
+                        stop_loss: filterResult.trade_details.stop_loss,
+                        take_profit: filterResult.trade_details.take_profit,
+                        rrr: filterResult.trade_details.rrr || '1:3',
+                        size: filterResult.trade_details.size,
+                        capital_risk_percent: `${riskPct}%`,
+                        order_type: signalData.order_type === 'limit' ? 'Resting Limit' : 'Market',
+                        order_id: results.order_id,
+                        entry_time: orderRes.response?.result?.created_at || filterResult.trade_details.timestamp_utc || new Date().toISOString()
+                    }, config);
+                    results.whatsapp_alert = waRes;
+                    console.log(`[Delta Bridge] Automatic WhatsApp alert triggered for ${signalData.symbol}`);
+                } catch(waErr) {
+                    console.error('[Delta Bridge] WhatsApp alert trigger error:', waErr.message);
+                }
             }
         } else {
+            const errObj = orderRes.response?.error;
+            const errMsg = typeof errObj === 'string'
+                ? errObj
+                : (errObj?.code ? `${errObj.code}${errObj.context ? `: ${JSON.stringify(errObj.context)}` : ''}` : null);
             results.verdict = 'FAILED_ON_EXCHANGE';
-            results.reject_reason = orderRes.response?.error?.code || orderRes.error || 'ORDER_REJECTED';
+            results.reject_reason = errMsg || orderRes.error || orderRes.message || `HTTP_${orderRes.http_status || 'ERROR'}`;
         }
     } else {
         results.verdict = 'DRY_RUN_PASSED';
@@ -1597,11 +1756,12 @@ function startServer() {
 
         // Fetch Balance endpoint (Master Admin Only)
         if (req.method === 'GET' && cleanPath === '/api/balance') {
-            if (!isAuthorized(req, config, true)) {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
                 res.writeHead(403, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'Balance viewing restricted to Master Admin.' }));
             }
-            const balRes = await fetchDeltaBalance(config);
+            const balRes = await fetchDeltaBalance(liveConf);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify(balRes, null, 2));
         }
@@ -1681,6 +1841,64 @@ function startServer() {
             return;
         }
 
+        // Sync Verified Vault Delta API Keys to Render Runtime + Postgres (Master Admin Only)
+        if (req.method === 'POST' && cleanPath === '/api/delta-keys') {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'API key sync restricted to Master Admin.' }));
+            }
+            let body = '';
+            req.on('data', chunk => body += chunk);
+            req.on('end', async () => {
+                try {
+                    const data = JSON.parse(body || '{}');
+                    const apiKey = String(data.apiKey || data.api_key || '').trim();
+                    const apiSecret = String(data.apiSecret || data.api_secret || '').trim();
+                    const environment = String(data.environment || 'live_india').trim();
+                    if (!apiKey || !apiSecret) {
+                        res.writeHead(400, { 'Content-Type': 'application/json' });
+                        return res.end(JSON.stringify({ success: false, error: 'MISSING_KEYS' }));
+                    }
+
+                    await saveRuntimeDeltaKeys(apiKey, apiSecret, environment);
+                    const updatedConf = loadConfig();
+                    const balRes = await fetchDeltaBalance(updatedConf);
+                    if (activeScanner && typeof activeScanner.refreshAccountHealth === 'function') {
+                        activeScanner.refreshAccountHealth(true).catch(() => {});
+                    }
+
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({
+                        success: true,
+                        verified: Boolean(balRes.success),
+                        balanceUsd: balRes.success ? balRes.available_balance : null,
+                        error: balRes.success ? null : (balRes.response?.error?.code || balRes.reason || 'KEY_CHECK_FAILED'),
+                        keyPrefix: apiKey.slice(0, 6)
+                    }));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: false, error: e.message }));
+                }
+            });
+            return;
+        }
+
+        // Combined Execution & Rejection Audit Logs endpoint
+        if (req.method === 'GET' && cleanPath === '/api/execution-logs') {
+            const limitParam = Number(urlObj.searchParams.get('limit') || 40);
+            const dbLogs = await getRecentExecutionAuditFromDb(limitParam);
+            const memLogs = activeScanner && Array.isArray(activeScanner.executionAuditLogs)
+                ? activeScanner.executionAuditLogs
+                : [];
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+                success: true,
+                dbLogs,
+                memLogs
+            }, null, 2));
+        }
+
         // Multi-Asset Setup Diagnostic Analyzer endpoint (Viewer & Admin)
         if (req.method === 'GET' && (cleanPath === '/api/analyze' || cleanPath.startsWith('/api/analyze/'))) {
             const targetSymbol = (cleanPath.replace('/api/analyze/', '').replace('/api/analyze', '') || urlObj.searchParams.get('symbol') || 'XRPUSD').toUpperCase();
@@ -1708,7 +1926,8 @@ function startServer() {
 
         // Place Resting Zone Limit Order endpoint (Master Admin Only)
         if (req.method === 'POST' && cleanPath === '/api/order/limit') {
-            if (!isAuthorized(req, config, true)) {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
                 res.writeHead(403, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'Order execution restricted to Master Admin.' }));
             }
@@ -1717,8 +1936,8 @@ function startServer() {
             req.on('end', async () => {
                 try {
                     const reqData = JSON.parse(body || '{}');
-                    const balRes = await fetchDeltaBalance(config);
-                    const bal = balRes.success ? balRes.available_balance : (reqData.account_balance || 0.60);
+                    const balRes = await fetchDeltaBalance(liveConf);
+                    const bal = balRes.success ? balRes.available_balance : (reqData.account_balance || 0);
 
                     const payload = {
                         symbol: reqData.symbol || 'XRPUSD',
@@ -1746,29 +1965,32 @@ function startServer() {
 
         // Live Positions endpoint (Master Admin Only)
         if (req.method === 'GET' && cleanPath === '/api/positions') {
-            if (!isAuthorized(req, config, true)) {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
                 res.writeHead(403, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'Positions viewing restricted to Master Admin.' }));
             }
-            const posRes = await fetchDeltaPositions(config);
+            const posRes = await fetchDeltaPositions(liveConf);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify(posRes, null, 2));
         }
 
         // Live Open Orders endpoint (Master Admin Only)
         if (req.method === 'GET' && cleanPath === '/api/orders') {
-            if (!isAuthorized(req, config, true)) {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
                 res.writeHead(403, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'Orders viewing restricted to Master Admin.' }));
             }
-            const ordRes = await fetchDeltaOrders(config);
+            const ordRes = await fetchDeltaOrders(liveConf);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify(ordRes, null, 2));
         }
 
         // Cancel Order endpoint (Master Admin Only)
         if (req.method === 'POST' && cleanPath === '/api/order/cancel') {
-            if (!isAuthorized(req, config, true)) {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
                 res.writeHead(403, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: 'FORBIDDEN', message: 'Order cancellation restricted to Master Admin.' }));
             }
@@ -1777,7 +1999,7 @@ function startServer() {
             req.on('end', async () => {
                 try {
                     const data = JSON.parse(body || '{}');
-                    const cancelRes = await cancelDeltaOrder(config, data.order_id, data.product_id);
+                    const cancelRes = await cancelDeltaOrder(liveConf, data.order_id, data.product_id);
                     res.writeHead(cancelRes.success ? 200 : 400, { 'Content-Type': 'application/json' });
                     return res.end(JSON.stringify(cancelRes, null, 2));
                 } catch(e) {
@@ -3259,11 +3481,15 @@ function startServer() {
     });
 
     const PORT = process.env.PORT || config.port || 5050;
-    server.listen(PORT, () => {
+    server.listen(PORT, async () => {
         console.log(`[Delta Bridge] Institutional Terminal running on port ${PORT}`);
         console.log(`[Delta Bridge] Access PIN: ${config.access_pin || 'delta2026'}`);
         console.log(`[Delta Bridge] Health Check: http://localhost:${PORT}/health`);
         console.log(`[Delta Bridge] Dashboard: http://localhost:${PORT}`);
+        await loadRuntimeDeltaKeysFromDb();
+        if (activeScanner && typeof activeScanner.refreshAccountHealth === 'function') {
+            activeScanner.refreshAccountHealth(true).catch(() => {});
+        }
         // Initialize WhatsApp Linked Device Engine
         initWhatsApp();
     });
@@ -3280,12 +3506,15 @@ module.exports = {
     getDeltaBaseUrl,
     getDeltaWebUrl,
     getContractMultiplier,
+    maxExchangeLeverage,
     fetchDeltaBalance,
     fetchDeltaPositions,
     fetchDeltaOrders,
     cancelDeltaOrder,
     editDeltaStopLossOrder,
-    calculateAdaptiveLeverage
+    calculateAdaptiveLeverage,
+    recordExecutionAuditToDb,
+    getRecentExecutionAuditFromDb
 };
 
 if (require.main === module) {

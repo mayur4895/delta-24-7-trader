@@ -318,17 +318,29 @@ function formatTradeAlertMessage(trade) {
     const orderType = (trade.order_type || trade.orderType || 'Market');
     const orderId = trade.order_id || trade.orderId || 'DELTA_LIVE';
 
-    const isMarginIssue = trade.is_margin_warning || (trade.margin_status === 'INSUFFICIENT_MARGIN') || !!trade.margin_warning;
-    const header = isMarginIssue 
-        ? `⚠️ *Delta Trade Alert: Retest Confirmed (Margin Warning)*` 
-        : `🔔 *Delta Trade Alert: Retest Confirmed & Executed*`;
+    const isRejected = Boolean(
+        trade.is_rejected ||
+        trade.status === 'REJECTED' ||
+        trade.status === 'FAILED_ON_EXCHANGE' ||
+        trade.reject_reason
+    );
+    const isMarginIssue = !isRejected && (trade.is_margin_warning || (trade.margin_status === 'INSUFFICIENT_MARGIN') || !!trade.margin_warning);
+
+    const header = isRejected
+        ? `❌ *Delta Trade Alert: Setup Triggered — Order REJECTED*`
+        : isMarginIssue
+            ? `⚠️ *Delta Trade Alert: Retest Confirmed (Margin Warning)*`
+            : `🔔 *Delta Trade Alert: Retest Confirmed & Executed*`;
     
     const reqMarginStr = trade.required_margin ? `$${parseFloat(trade.required_margin).toFixed(2)}` : 'N/A';
     const availBalStr = trade.available_balance !== undefined ? `$${parseFloat(trade.available_balance).toFixed(2)}` : 'N/A';
+    const rejectReason = trade.reject_reason || trade.error || 'Exchange rejected the order';
 
-    const statusLine = isMarginIssue
-        ? `• Status: *⚠️ Auto-Order Blocked: Insufficient Margin*\n• Required Margin: *${reqMarginStr}*\n• Available Balance: *${availBalStr}*\n• Action: *Deposit funds on Delta Exchange to auto-execute, or enter trade manually.*`
-        : `• Status: *🟢 Retest Confirmed & Order Placed on Delta India*\n• Order Type: *${orderType}*\n• Order ID: *#${orderId}*`;
+    const statusLine = isRejected
+        ? `• Status: *🔴 NOT Executed on Delta India*\n• Order Type: *${orderType}*\n• Reject Reason: *${rejectReason}*`
+        : isMarginIssue
+            ? `• Status: *⚠️ Auto-Order Blocked: Insufficient Margin*\n• Required Margin: *${reqMarginStr}*\n• Available Balance: *${availBalStr}*\n• Action: *Deposit funds on Delta Exchange to auto-execute, or enter trade manually.*`
+            : `• Status: *🟢 Retest Confirmed & Order Placed on Delta India*\n• Order Type: *${orderType}*\n• Order ID: *#${orderId}*`;
     
     let entryDate = new Date();
     const rawTime = trade.entry_time || trade.entryTime || trade.timestamp || trade.created_at || trade.time;
