@@ -802,6 +802,14 @@ async function handleTradeSignal(signalData) {
         steps: {}
     };
 
+    const incomingCat = String(signalData.trade_category || signalData.tradeCategory || '').toUpperCase();
+    const incomingTf = String(signalData.timeframe || signalData.resolution || '').toUpperCase();
+    if (incomingCat.includes('SWING') || incomingTf === '4H' || incomingTf === '240') {
+        results.verdict = 'REJECTED';
+        results.reject_reason = 'SWING_TRADING_DISABLED';
+        return results;
+    }
+
     // 1. News Filter Gate
     if (config.news_filter && config.news_filter.enabled) {
         const newsCheck = await checkNewsLockout(

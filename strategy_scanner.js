@@ -187,43 +187,31 @@ class StrategyScanner {
     }
 
     /**
-     * Classifies trade setup into Scalping, Intraday, or Swing based on risk percentage, hold time & timeframe:
-     * - Scalping: 15M chart / Risk <= 0.60% (~15 to 45 min hold, RRR 1:2 to 1:3)
-     * - Intraday: 1H chart / Risk 0.60% to 1.80% (~2 to 8 hours hold, RRR 1:3)
-     * - Swing: 4H chart / Risk > 1.80% (~1 to 3 days hold, RRR 1:3 to 1:4)
+     * Classifies actionable trade setups into Scalping or Intraday (Swing trading disabled).
      */
     classifyTrade(riskPct, resolution = '15') {
-        if (resolution === '240') {
-            return {
-                category: '🌊 SWING',
-                duration: '~1 to 3 Days',
-                timeframe: '4H',
-                typicalRrr: '1:3 to 1:4'
-            };
-        } else if (resolution === '60') {
+        if (resolution === '60') {
             return {
                 category: '🎯 INTRADAY',
                 duration: '~2 to 8 Hours',
                 timeframe: '1H',
                 typicalRrr: '1:3'
             };
-        } else {
-            if (riskPct <= 0.60) {
-                return {
-                    category: '⚡ SCALPING',
-                    duration: '~15 to 45 Minutes',
-                    timeframe: '15M',
-                    typicalRrr: '1:2 to 1:3'
-                };
-            } else {
-                return {
-                    category: '🎯 INTRADAY',
-                    duration: '~1 to 3 Hours',
-                    timeframe: '15M',
-                    typicalRrr: '1:3'
-                };
-            }
         }
+        if (riskPct <= 0.60) {
+            return {
+                category: '⚡ SCALPING',
+                duration: '~15 to 45 Minutes',
+                timeframe: '15M',
+                typicalRrr: '1:2 to 1:3'
+            };
+        }
+        return {
+            category: '🎯 INTRADAY',
+            duration: '~1 to 3 Hours',
+            timeframe: '15M',
+            typicalRrr: '1:3'
+        };
     }
 
     /**
@@ -464,35 +452,30 @@ class StrategyScanner {
 
     /**
      * Parallel Multi-Timeframe Institutional Engine (Variant D):
-     * Evaluates 4H Macro Trend first, then runs 15M (Primary) and 1H (Diagnostic) with strict 4H confluence.
+     * Uses 4H solely as higher-timeframe macro trend filter (Swing trading disabled),
+     * then runs 15M (Primary Execution) and 1H (Diagnostic) with strict 4H trend confluence.
      */
     async analyzeMultiTimeframe(targetSymbol = this.symbol) {
         try {
-            const swing4h = await this.analyzeMarket(targetSymbol, '240');
-            const htTrend = swing4h && !swing4h.error ? swing4h.trend : null;
+            const ht4h = await this.analyzeMarket(targetSymbol, '240');
+            const htTrend = ht4h && !ht4h.error ? ht4h.trend : null;
 
             const [scalp15m, intraday1h] = await Promise.all([
                 this.analyzeMarket(targetSymbol, '15', { htTrend }),
                 this.analyzeMarket(targetSymbol, '60', { htTrend })
             ]);
 
-            // Auto-execution priority: 15M aligned with 4H & 200 EMA, or 4H Swing Zone (1H excluded from auto-exec)
-            let best = scalp15m;
-            if (scalp15m && scalp15m.setupStatus === 'READY_FOR_EXECUTION') {
-                best = scalp15m;
-            } else if (swing4h && swing4h.setupStatus === 'READY_FOR_EXECUTION') {
-                best = swing4h;
-            } else if (swing4h && swing4h.targetZone && (!best?.targetZone || Math.abs(swing4h.targetZone.distancePct || 999) < Math.abs(best.targetZone.distancePct || 999))) {
-                best = swing4h;
-            }
+            // Swing trades disabled: only 15M aligned with 4H macro bias drives signals & auto-execution
+            const best = scalp15m;
 
             return {
                 symbol: targetSymbol,
-                livePrice: (scalp15m && scalp15m.livePrice) || (intraday1h && intraday1h.livePrice) || (swing4h && swing4h.livePrice),
+                livePrice: (scalp15m && scalp15m.livePrice) || (intraday1h && intraday1h.livePrice) || (ht4h && ht4h.livePrice),
                 trend: scalp15m ? scalp15m.trend : 'NEUTRAL',
+                macro4hTrend: htTrend || 'NEUTRAL',
                 scalp15m,
                 intraday1h,
-                swing4h,
+                swing4h: null,
                 bestSetup: best,
                 analysisTime: new Date().toISOString()
             };
@@ -766,7 +749,7 @@ class StrategyScanner {
             return;
         }
 
-        const analysis = mtf.bestSetup || mtf.scalp15m;
+        const analysis = mtf.scalp15m || mtf.bestSetup;
         if (!analysis || analysis.error) {
             this.logMessage(`[SCANNER - ${sym}] ${analysis ? analysis.message : 'No data'}`);
             return;
@@ -790,6 +773,7 @@ class StrategyScanner {
             candleClose: analysis.candleClose,
             livePrice: analysis.livePrice,
             trend: analysis.trend,
+            macro4hTrend: mtf.macro4hTrend || 'NEUTRAL',
             ema4h: analysis.ema4h,
             setupBuilt: analysis.setupBuilt,
             setupStatus: analysis.setupStatus,
@@ -800,7 +784,7 @@ class StrategyScanner {
             summary: analysis.simpleExplanation,
             scalp15m: mtf.scalp15m,
             intraday1h: mtf.intraday1h,
-            swing4h: mtf.swing4h,
+            swing4h: null,
             bestSetup: mtf.bestSetup
         };
         this.symbolStatuses.set(sym, statusObj);
@@ -898,6 +882,12 @@ class StrategyScanner {
      */
     async processReadySignal(sym, zone, triggerPrice, triggerSource = 'WS_REALTIME_TICK') {
         if (!zone || !this.isRunning) return;
+        const zoneCat = String(zone.tradeCategory || '').toUpperCase();
+        const zoneTf = String(zone.timeframe || '').toUpperCase();
+        if (zoneCat.includes('SWING') || zoneTf === '4H') {
+            this.logMessage(`⏭️ [SWING DISABLED - ${sym}] Ignored 4H Swing signal (Swing execution & WhatsApp alerts disabled).`);
+            return;
+        }
         const zoneKey = `${sym}_${zone.side}_${zone.entryLimit}_${zone.sl}`;
         const nowMs = Date.now();
         const prevExec = this.executedZones.get(zoneKey);
@@ -1270,7 +1260,7 @@ class StrategyScanner {
             this.latestStatus.wsLastTickAt = this.wsLastTickAt;
         }
 
-        const frames = [cached.scalp15m, cached.intraday1h, cached.swing4h].filter(Boolean);
+        const frames = [cached.scalp15m, cached.intraday1h].filter(Boolean);
         for (const tf of frames) {
             tf.livePrice = livePrice;
             if (tf.targetZone) {
@@ -1294,8 +1284,8 @@ class StrategyScanner {
 
         if (!this.isRunning || this.executingSymbols.has(sym)) return;
 
-        // Variant D: Auto-execute 15M & 4H Institutional Zone Retests only (1H excluded, no momentum chasing)
-        const execFrames = [cached.scalp15m, cached.swing4h].filter(Boolean);
+        // Variant D: Auto-execute 15M Institutional Zone Retests only (4H Swing & 1H excluded)
+        const execFrames = [cached.scalp15m].filter(Boolean);
         for (const tf of execFrames) {
             const z = tf.targetZone;
             if (tf.setupStatus === 'WAITING_FOR_RETEST' && z) {

@@ -507,12 +507,21 @@ ${statusLine}
     };
 }
 
+function isSwingDisabledPayload(payload = {}) {
+    const cat = String(payload.tradeCategory || payload.trade_category || '').toUpperCase();
+    const tf = String(payload.timeframe || payload.resolution || '').toUpperCase();
+    return cat.includes('SWING') || tf === '4H' || tf === '240';
+}
+
 /**
  * Send Stage 1 Alert: Setup Formed (Waiting for Retest)
  */
 async function sendWhatsAppSetupFormingAlert(setupData) {
     if (!triggerSettings.enabled || !triggerSettings.stage1_setup_formed) {
         return { skipped: true, reason: 'Stage 1 alert disabled in WhatsApp trigger settings' };
+    }
+    if (isSwingDisabledPayload(setupData)) {
+        return { skipped: true, reason: 'Swing alerts disabled' };
     }
     const symbol = setupData.symbol || 'XRPUSD';
     const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
@@ -550,6 +559,9 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
     if (!triggerSettings.enabled || !triggerSettings.stage2_approaching) {
         return { skipped: true, reason: 'Stage 2 alert disabled in WhatsApp trigger settings' };
     }
+    if (isSwingDisabledPayload(setupData)) {
+        return { skipped: true, reason: 'Swing alerts disabled' };
+    }
     const symbol = setupData.symbol || 'XRPUSD';
     const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
     const sl = setupData.stop_loss || setupData.sl || 'N/A';
@@ -586,6 +598,9 @@ async function sendWhatsAppTradeAlert(tradeData, config = {}) {
     const isTestAlert = Boolean(config && config.force);
     if (!isTestAlert && (!triggerSettings.enabled || !triggerSettings.stage3_execution)) {
         return { skipped: true, reason: 'Stage 3 alert disabled in WhatsApp trigger settings' };
+    }
+    if (!isTestAlert && isSwingDisabledPayload(tradeData)) {
+        return { skipped: true, reason: 'Swing alerts disabled' };
     }
     const formatted = formatTradeAlertMessage(tradeData);
     const symbol = tradeData.symbol || 'XRPUSD';
@@ -818,6 +833,9 @@ async function sendWhatsAppForexAlert(signalData, config = {}) {
     const isTestAlert = Boolean(config && config.force);
     if (!isTestAlert && (!triggerSettings.enabled || !triggerSettings.stage3_execution)) {
         return { skipped: true, reason: 'Stage 3 alert disabled in WhatsApp trigger settings' };
+    }
+    if (!isTestAlert && isSwingDisabledPayload(signalData)) {
+        return { skipped: true, reason: 'Swing alerts disabled' };
     }
 
     const formatted = formatForexMessage(signalData, 'TRIGGERED');

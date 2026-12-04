@@ -194,13 +194,10 @@ function processSignal({
 
     const riskPct = (bracket.riskDist / entryPrice) * 100;
     let tradeCategory = '🎯 INTRADAY';
-    let expectedDuration = '~2 to 8 Hours';
+    let expectedDuration = '~1 to 8 Hours';
     if (riskPct <= 0.60) {
         tradeCategory = '⚡ SCALPING';
         expectedDuration = '~15 to 45 Minutes';
-    } else if (riskPct > 1.80) {
-        tradeCategory = '🌊 SWING';
-        expectedDuration = '~1 to 3 Days';
     }
 
     const tradeRecord = {
