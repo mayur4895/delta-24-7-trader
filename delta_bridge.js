@@ -263,7 +263,7 @@ async function getRecentExecutionAuditFromDb(limit = 40) {
              FROM "TradeExecutionLog"
              ORDER BY "createdAt" DESC
              LIMIT $1`,
-            [Math.min(Math.max(1, Number(limit) || 40), 100)]
+            [Math.min(Math.max(1, Number(limit) || 40), 250)]
         );
         return res.rows;
     } catch (err) {
