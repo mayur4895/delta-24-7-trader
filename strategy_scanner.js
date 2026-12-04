@@ -39,8 +39,10 @@ const {
 const {
     isForexAnalysisSymbol,
     fetchForexAnalysisCandles,
-    fetchForexLiveSnapshot
+    fetchAllOandaQuotes
 } = require('./modules/forex_feed');
+
+const PROXIMITY_ALERT_PCT = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
 
 class StrategyScanner {
     constructor(options = {}) {
@@ -110,8 +112,8 @@ class StrategyScanner {
     }
 
     /**
-     * Fetch historical candles from Delta Exchange India (or COMEX Futures for XAUUSD / XAGUSD)
-     * resolutions: '15' (15m Scalping), '60' (1h Intraday), '240' (4h Swing)
+     * Fetch historical candles from Delta Exchange India (or OANDA:XAUUSD / OANDA:XAGUSD for Forex analysis)
+     * resolutions: '15' (15m Scalping), '60' (1h Intraday), '240' (4h macro bias filter)
      */
     async fetchDeltaCandles(symbol = this.symbol, resolution = '15', lookbackDays = null) {
         const symUpper = (symbol || '').toUpperCase();
@@ -410,7 +412,7 @@ class StrategyScanner {
         return {
             symbol: targetSymbol,
             isAlertOnly: isForex,
-            feedSource: isForex ? 'COMEX + OANDA Spot Ref' : 'Delta Exchange India',
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
             spotReferencePrice: spotRef,
             timeframe: tfLabel,
             resolution: resolution,
@@ -766,7 +768,7 @@ class StrategyScanner {
             running: this.isRunning,
             symbol: sym,
             isAlertOnly: isForex,
-            feedSource: isForex ? 'COMEX + OANDA Spot Ref' : 'Delta Exchange India',
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
             spotReferencePrice: spotRef,
             lastScanTime: timestampStr,
             lastBarTime: analysis.candleTime,
@@ -795,24 +797,24 @@ class StrategyScanner {
         }
 
         if (isNewBar || analysis.setupStatus === 'READY_FOR_EXECUTION' || (analysis.targetZone && Math.abs(analysis.targetZone.distancePct || 999) <= 1.0)) {
-            const tag = isForex ? 'FOREX ANALYSIS ONLY' : 'SCAN';
-            this.logMessage(`[${tag} - ${sym}] [${analysis.timeframe || '15M'} ${analysis.tradeCategory || '⚡ SCALPING'}] COMEX: $${analysis.livePrice}${spotRef ? ` | Spot: $${spotRef}` : ''} | Close: $${analysis.candleClose} | Trend: ${analysis.trend === 'BULLISH' ? '🟢 BULLISH' : '🔴 BEARISH'}`);
+            const tag = isForex ? 'FOREX OANDA ANALYSIS' : 'SCAN';
+            this.logMessage(`[${tag} - ${sym}] [${analysis.timeframe || '15M'} ${analysis.tradeCategory || '⚡ SCALPING'}] Live: $${analysis.livePrice} | Close: $${analysis.candleClose} | Trend: ${analysis.trend === 'BULLISH' ? '🟢 BULLISH' : '🔴 BEARISH'}`);
         }
 
         if (analysis.setupStatus === 'READY_FOR_EXECUTION' && analysis.targetZone) {
             await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, '60S_CANDLE_SCAN');
         } else if (analysis.targetZone) {
             const dist = analysis.targetZone.distancePct;
-            if (isNewBar || (dist !== null && Math.abs(dist) <= 0.05)) {
+            const isCloseToEntry = dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT;
+            if (isNewBar || isCloseToEntry) {
                 this.logMessage(`[TARGET - ${sym}] [${analysis.targetZone.tradeCategory || '🎯 INTRADAY'}] ${analysis.targetZone.type}: $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | Distance: ${dist}%`);
             }
 
             const zoneKey = `${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
             const nowMs = Date.now();
 
-            // Stage 2 vs Stage 1 Alert Routing:
-            // Stage 2: Actual reminder when price approaches within 0.05% of entry (Strictly once per zone)
-            if (dist !== null && dist !== undefined && Math.abs(dist) <= 0.05) {
+            // Proximity-Only WhatsApp Rule (ALL assets): ONLY message when live price is close to entry (<= PROXIMITY_ALERT_PCT)
+            if (isCloseToEntry) {
                 const approachingKey = `${zoneKey}_APPROACHING`;
                 const lastAppr = this.alertedZones.get(approachingKey);
                 if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
@@ -836,33 +838,6 @@ class StrategyScanner {
                         });
                     } catch (waErr) {
                         console.error(`[Scanner - ${sym}] WhatsApp Approaching Alert Error:`, waErr.message);
-                    }
-                }
-            } else {
-                // Stage 1: Setup Formed (Waiting for Pullback/Rally - Strictly once per zone)
-                const formedKey = `${zoneKey}_FORMED`;
-                const lastFormed = this.alertedZones.get(formedKey);
-                if (!lastFormed || (nowMs - lastFormed) > (12 * 60 * 60 * 1000)) {
-                    this.alertedZones.set(formedKey, nowMs);
-                    try {
-                        await sendWhatsAppSetupFormingAlert({
-                            symbol: sym,
-                            isForexSignal: isForex,
-                            spotReferencePrice: spotRef,
-                            side: analysis.targetZone.side,
-                            direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
-                            tradeCategory: analysis.targetZone.tradeCategory,
-                            expectedDuration: analysis.targetZone.expectedDuration,
-                            trade_category: analysis.targetZone.tradeCategory,
-                            expected_duration: analysis.targetZone.expectedDuration,
-                            entry: analysis.targetZone.entryLimit,
-                            sl: analysis.targetZone.sl,
-                            tp: analysis.targetZone.tp,
-                            livePrice: analysis.livePrice,
-                            distancePct: dist
-                        });
-                    } catch (waErr) {
-                        console.error(`[Scanner - ${sym}] WhatsApp Setup Alert Error:`, waErr.message);
                     }
                 }
             }
@@ -901,14 +876,13 @@ class StrategyScanner {
         this.executedZones.set(zoneKey, nowMs);
 
         try {
-            // FOREX / COMEX ASSETS (XAUUSD & XAGUSD): Strictly ALERT-ONLY — NEVER auto-execute on Delta Exchange!
+            // FOREX OANDA ASSETS (XAUUSD & XAGUSD): Strictly ALERT-ONLY — NEVER auto-execute on Delta Exchange!
             if (isForexAnalysisSymbol(sym)) {
                 const execAlertKey = `${zoneKey}_EXECUTED`;
                 const lastExec = this.alertedZones.get(execAlertKey);
                 const canAlert = !lastExec || (nowMs - lastExec) > (12 * 60 * 60 * 1000);
-                const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(sym) || null) : null;
 
-                this.logMessage(`🪙 [FOREX SIGNAL TRIGGERED - ${sym}] ${zone.type} @ $${zone.entryLimit} (Live COMEX: $${triggerPrice}${spotRef ? ` | Spot: $${spotRef}` : ''}) — ALERT ONLY (No Delta Auto-Trade).`);
+                this.logMessage(`🪙 [FOREX SIGNAL TRIGGERED - ${sym}] ${zone.type} @ $${zone.entryLimit} (Live OANDA: $${triggerPrice}) — ALERT ONLY (No Delta Auto-Trade).`);
 
                 this.latestStatus.lastSignal = {
                     time: new Date().toISOString(),
@@ -929,7 +903,6 @@ class StrategyScanner {
                         stop_loss: zone.sl,
                         take_profit: zone.tp,
                         livePrice: triggerPrice,
-                        spotReferencePrice: spotRef,
                         entry_time: new Date().toISOString(),
                         isForexSignal: true
                     }).catch(() => {});
@@ -1124,27 +1097,25 @@ class StrategyScanner {
     }
 
     /**
-     * Poll live COMEX + OANDA Spot quotes for XAUUSD / XAGUSD (Alert-Only Analysis Assets)
+     * Poll live OANDA quotes for XAUUSD / XAGUSD (Alert-Only Analysis Assets)
      */
     async pollForexQuotes() {
         const forexSyms = this.symbols.filter(s => isForexAnalysisSymbol(s));
         if (forexSyms.length === 0) return;
 
-        for (const sym of forexSyms) {
-            try {
-                const snap = await fetchForexLiveSnapshot(sym);
-                if (!snap) continue;
-                if (snap.spotPrice) {
-                    this.forexSpotPrices.set(sym, snap.spotPrice);
+        try {
+            const quotesMap = await fetchAllOandaQuotes();
+            for (const sym of forexSyms) {
+                const snap = quotesMap.get(sym);
+                const oandaPrice = snap?.oandaPrice;
+                if (Number.isFinite(oandaPrice) && oandaPrice > 0) {
+                    this.forexSpotPrices.set(sym, oandaPrice);
                     const cached = this.symbolStatuses.get(sym);
-                    if (cached) cached.spotReferencePrice = snap.spotPrice;
+                    if (cached) cached.spotReferencePrice = oandaPrice;
+                    this.handleLiveTick(sym, oandaPrice);
                 }
-                const feedPrice = snap.comexPrice || snap.spotPrice;
-                if (Number.isFinite(feedPrice) && feedPrice > 0) {
-                    this.handleLiveTick(sym, feedPrice);
-                }
-            } catch (_) {}
-        }
+            }
+        } catch (_) {}
     }
 
     /**
@@ -1301,9 +1272,9 @@ class StrategyScanner {
                     return;
                 }
 
-                // Trigger Stage 2 Approaching alert immediately on tick if within 0.05%
+                // Trigger Stage 2 Approaching alert ONLY when live price is close to entry (<= PROXIMITY_ALERT_PCT)
                 const dist = z.distancePct;
-                if (dist !== null && dist !== undefined && Math.abs(dist) <= 0.05) {
+                if (dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT) {
                     const zoneKey = `${sym}_${z.side}_${z.entryLimit}_${z.sl}`;
                     const approachingKey = `${zoneKey}_APPROACHING`;
                     const nowMs = Date.now();
@@ -1396,7 +1367,7 @@ class StrategyScanner {
             assetSummaries[sym] = {
                 symbol: sym,
                 isAlertOnly: Boolean(st.isAlertOnly || isForexAnalysisSymbol(sym)),
-                feedSource: st.feedSource || (isForexAnalysisSymbol(sym) ? 'COMEX + OANDA Spot Ref' : 'Delta Exchange India'),
+                feedSource: st.feedSource || (isForexAnalysisSymbol(sym) ? 'OANDA' : 'Delta Exchange India'),
                 spotReferencePrice: st.spotReferencePrice || forexSpotPricesObj[sym] || null,
                 livePrice: st.livePrice,
                 trend: st.trend,

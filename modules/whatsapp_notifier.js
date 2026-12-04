@@ -182,12 +182,12 @@ function getForexLabelMeta(sym) {
     if (clean === 'XAUUSD') {
         return {
             pair: 'XAU/USD (Real Gold)',
-            feed: 'COMEX Gold (GC=F) • OANDA Spot Ref'
+            feed: 'OANDA:XAUUSD'
         };
     }
     return {
         pair: 'XAG/USD (Real Silver)',
-        feed: 'COMEX Silver (SI=F) • OANDA Spot Ref'
+        feed: 'OANDA:XAGUSD'
     };
 }
 
@@ -212,7 +212,7 @@ function getCurrentIstTimestamp(rawTime = null) {
 }
 
 /**
- * Dedicated Forex / COMEX message formatter (XAUUSD & XAGUSD - Alert Only, NO Auto-Trade)
+ * Dedicated OANDA Forex message formatter (XAUUSD & XAGUSD - Alert Only, NO Auto-Trade)
  */
 function formatForexMessage(payload, stage = 'TRIGGERED') {
     const rawSymbol = payload.symbol || 'XAUUSD';
@@ -227,24 +227,22 @@ function formatForexMessage(payload, stage = 'TRIGGERED') {
     const entry = payload.entry_price || payload.entryLimit || payload.entry || 'N/A';
     const sl = payload.stop_loss || payload.sl || 'N/A';
     const tp = payload.take_profit || payload.tp || 'N/A';
-    const currentPrice = payload.currentPrice || payload.livePrice || 'N/A';
-    const spotRef = payload.spotReferencePrice ? `$${payload.spotReferencePrice}` : null;
+    const currentPrice = payload.currentPrice || payload.livePrice || payload.spotReferencePrice || 'N/A';
     const distPct = payload.distancePct !== undefined ? payload.distancePct : (payload.distPct || '');
     const timeIst = getCurrentIstTimestamp(payload.entry_time || payload.time);
 
-    let header = `🪙 *FOREX / COMEX SIGNAL TRIGGERED (NO AUTO-TRADE)*`;
-    let actionNote = `Action: *Take manually in Forex/CFD account if desired. Delta Auto-Trade is DISABLED for ${rawSymbol}.*`;
+    let header = `🪙 *FOREX (OANDA) SIGNAL TRIGGERED (NO AUTO-TRADE)*`;
+    let actionNote = `Action: *Take manually in your Forex account if desired. Delta Auto-Trade is DISABLED for ${rawSymbol}.*`;
 
     if (stage === 'FORMED') {
-        header = `🏛️ *FOREX WATCHLIST [ALERT ONLY]: Setup Formed*`;
-        actionNote = `Status: *${isLong ? '⏳ Fresh Demand Zone — Waiting for Pullback' : '⏳ Fresh Supply Zone — Waiting for Rally'}*`;
+        header = `🏛️ *FOREX (OANDA) [ALERT ONLY]: Near Entry Zone*`;
+        actionNote = `Status: *${isLong ? '⏳ Price near Demand Zone — Prepare BUY' : '⏳ Price near Supply Zone — Prepare SELL'}*`;
     } else if (stage === 'APPROACHING') {
-        header = `⚡ *FOREX PRE-ALERT [ALERT ONLY]: Approaching Zone*`;
-        actionNote = `Action: *Price is within 0.05% of entry (${distPct}% away). Prepare Forex limit/entry manually.*`;
+        header = `⚡ *FOREX (OANDA) PRE-ALERT [ALERT ONLY]: Approaching Entry*`;
+        actionNote = `Action: *OANDA price is very close (${distPct}% from entry). Prepare manual execution.*`;
     }
 
-    const spotLine = spotRef ? `\n• Spot Ref (OANDA/FX): *${spotRef}*` : '';
-    const distLine = stage !== 'TRIGGERED' && distPct !== '' ? ` (${distPct}% to zone)` : '';
+    const distLine = stage !== 'TRIGGERED' && distPct !== '' ? ` (${distPct}% to entry)` : '';
 
     const message = `${header}
 
@@ -257,7 +255,7 @@ function formatForexMessage(payload, stage = 'TRIGGERED') {
 • Stop Loss (1R): *$${sl}*
 • Take Profit (3R): *$${tp}*
 • Target RRR: *1:3 (Move SL to +0.1R at +1R)*
-• Live COMEX Price: *$${currentPrice}*${distLine}${spotLine}
+• Live OANDA Price: *$${currentPrice}*${distLine}
 • Execution Mode: *📢 SIGNAL ALERT ONLY (No Auto-Order)*
 • ${actionNote}
 • Time: *${timeIst}*`;
@@ -390,7 +388,7 @@ function formatApproachingZoneMessage(setup) {
 • Planned Take Profit: *$${tp}*
 • Target RRR: *1:3* (Range: 1:2 to 1:4)
 • Current Price: *$${currentPrice}* (*${distPct}% from entry*)
-• Action: *Price is within 0.05% of entry zone. Prepare for execution or place resting limit order.*
+• Action: *Price is very close to entry zone. Prepare for execution or place resting limit order.*
 • Alert Time: *${timeIst}*`;
 
     return {
@@ -523,6 +521,11 @@ async function sendWhatsAppSetupFormingAlert(setupData) {
     if (isSwingDisabledPayload(setupData)) {
         return { skipped: true, reason: 'Swing alerts disabled' };
     }
+    const maxProx = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
+    const rawDist = setupData.distancePct !== undefined ? setupData.distancePct : setupData.distPct;
+    if (rawDist !== undefined && rawDist !== null && Number.isFinite(Number(rawDist)) && Math.abs(Number(rawDist)) > maxProx) {
+        return { skipped: true, reason: `Price distance (${rawDist}%) exceeds proximity threshold (${maxProx}%)` };
+    }
     const symbol = setupData.symbol || 'XRPUSD';
     const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
     const sl = setupData.stop_loss || setupData.sl || 'N/A';
@@ -561,6 +564,11 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
     }
     if (isSwingDisabledPayload(setupData)) {
         return { skipped: true, reason: 'Swing alerts disabled' };
+    }
+    const maxProx = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
+    const rawDist = setupData.distancePct !== undefined ? setupData.distancePct : setupData.distPct;
+    if (rawDist !== undefined && rawDist !== null && Number.isFinite(Number(rawDist)) && Math.abs(Number(rawDist)) > maxProx) {
+        return { skipped: true, reason: `Price distance (${rawDist}%) exceeds proximity threshold (${maxProx}%)` };
     }
     const symbol = setupData.symbol || 'XRPUSD';
     const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
@@ -859,7 +867,7 @@ async function sendWhatsAppForexAlert(signalData, config = {}) {
 
     const results = [];
     for (const r of activeRecipients.filter(x => x.enabled !== false)) {
-        const res = await sendOrQueueMessage(r, formatted.text, 'Forex Spot/COMEX Signal Alert');
+        const res = await sendOrQueueMessage(r, formatted.text, 'OANDA Forex Signal Alert');
         results.push(res);
     }
 
@@ -896,11 +904,10 @@ async function sendTestWhatsAppAlert(customSymbol = 'PAXGUSD') {
                 direction: 'LONG',
                 tradeCategory: '⚡ SCALPING',
                 expectedDuration: '~15 to 45 Minutes',
-                entry_price: isGoldFx ? 3764.2 : 46.25,
-                stop_loss: isGoldFx ? 3756.4 : 45.95,
-                take_profit: isGoldFx ? 3787.6 : 47.15,
-                livePrice: isGoldFx ? 3764.9 : 46.37,
-                spotReferencePrice: isGoldFx ? 3744.5 : 46.27,
+                entry_price: isGoldFx ? 3670.5 : 44.14,
+                stop_loss: isGoldFx ? 3662.2 : 43.92,
+                take_profit: isGoldFx ? 3695.4 : 44.8,
+                livePrice: isGoldFx ? 3670.9 : 44.16,
                 isForexSignal: true
             },
             { force: true }
