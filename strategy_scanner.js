@@ -44,6 +44,11 @@ const {
 
 const PROXIMITY_ALERT_PCT = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
 
+function isGoldOrSilverAsset(sym) {
+    const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SLVONUSD';
+}
+
 class StrategyScanner {
     constructor(options = {}) {
         const defaultSyms = ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'SLVONUSD', 'XAUUSD', 'XAGUSD'];
@@ -813,8 +818,8 @@ class StrategyScanner {
             const zoneKey = `${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
             const nowMs = Date.now();
 
-            // Proximity-Only WhatsApp Rule (ALL assets): ONLY message when live price is close to entry (<= PROXIMITY_ALERT_PCT)
-            if (isCloseToEntry) {
+            // Proximity-Only WhatsApp Rule (Crypto only; Gold/Silver alert strictly at execution/entry point)
+            if (isCloseToEntry && !isGoldOrSilverAsset(sym)) {
                 const approachingKey = `${zoneKey}_APPROACHING`;
                 const lastAppr = this.alertedZones.get(approachingKey);
                 if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
@@ -877,7 +882,18 @@ class StrategyScanner {
 
         try {
             // FOREX OANDA ASSETS (XAUUSD & XAGUSD): Strictly ALERT-ONLY — NEVER auto-execute on Delta Exchange!
+            // Also require live price to actually sit at the execution zone (do not alert if price already drifted away).
             if (isForexAnalysisSymbol(sym)) {
+                const livePx = Number(this.forexSpotPrices?.get(sym) || this.livePrices?.get(sym) || triggerPrice);
+                const entryTarget = Number(zone.entryLimit || livePx);
+                const atDemandPoint = zone.side === 'BUY' && livePx <= (zone.top ?? entryTarget) * 1.0008 && livePx > zone.sl;
+                const atSupplyPoint = zone.side === 'SELL' && livePx >= (zone.bottom ?? entryTarget) * 0.9992 && livePx < zone.sl;
+                if (!atDemandPoint && !atSupplyPoint) {
+                    this.executedZones.delete(zoneKey);
+                    this.logMessage(`⏭️ [FOREX WAIT - ${sym}] Live OANDA $${livePx} is not at execution point ($${entryTarget}); alert deferred until actual tap.`);
+                    return;
+                }
+
                 const execAlertKey = `${zoneKey}_EXECUTED`;
                 const lastExec = this.alertedZones.get(execAlertKey);
                 const canAlert = !lastExec || (nowMs - lastExec) > (12 * 60 * 60 * 1000);
@@ -1272,9 +1288,9 @@ class StrategyScanner {
                     return;
                 }
 
-                // Trigger Stage 2 Approaching alert ONLY when live price is close to entry (<= PROXIMITY_ALERT_PCT)
+                // Trigger Stage 2 Approaching alert for crypto only (Gold/Silver alert strictly at execution/entry tap)
                 const dist = z.distancePct;
-                if (dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT) {
+                if (!isGoldOrSilverAsset(sym) && dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT) {
                     const zoneKey = `${sym}_${z.side}_${z.entryLimit}_${z.sl}`;
                     const approachingKey = `${zoneKey}_APPROACHING`;
                     const nowMs = Date.now();

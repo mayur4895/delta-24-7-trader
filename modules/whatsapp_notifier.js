@@ -177,6 +177,11 @@ function isForexAssetSymbol(sym) {
     return clean === 'XAUUSD' || clean === 'XAGUSD';
 }
 
+function isGoldOrSilverAsset(sym) {
+    const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SLVONUSD';
+}
+
 function getForexLabelMeta(sym) {
     const clean = String(sym || '').toUpperCase().replace(/[^A-Z]/g, '');
     if (clean === 'XAUUSD') {
@@ -521,6 +526,9 @@ async function sendWhatsAppSetupFormingAlert(setupData) {
     if (isSwingDisabledPayload(setupData)) {
         return { skipped: true, reason: 'Swing alerts disabled' };
     }
+    if (isGoldOrSilverAsset(setupData.symbol)) {
+        return { skipped: true, reason: 'Gold/Silver assets alert strictly at execution/entry point only' };
+    }
     const maxProx = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
     const rawDist = setupData.distancePct !== undefined ? setupData.distancePct : setupData.distPct;
     if (rawDist !== undefined && rawDist !== null && Number.isFinite(Number(rawDist)) && Math.abs(Number(rawDist)) > maxProx) {
@@ -564,6 +572,9 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
     }
     if (isSwingDisabledPayload(setupData)) {
         return { skipped: true, reason: 'Swing alerts disabled' };
+    }
+    if (isGoldOrSilverAsset(setupData.symbol)) {
+        return { skipped: true, reason: 'Gold/Silver assets alert strictly at execution/entry point only' };
     }
     const maxProx = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
     const rawDist = setupData.distancePct !== undefined ? setupData.distancePct : setupData.distPct;
