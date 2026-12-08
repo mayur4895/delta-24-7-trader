@@ -669,36 +669,45 @@ async function sendWhatsAppTradeAlert(tradeData, config = {}) {
 }
 
 /**
- * Send Breakeven Protection Alert when position reaches +1R and SL locks +0.1R
+ * Send SL Trailing / Breakeven Protection Alert when position advances across protection stages
  */
 async function sendWhatsAppBreakevenAlert(info) {
     if (!triggerSettings.enabled || !triggerSettings.stage3_execution) {
         return { skipped: true, reason: 'Execution alerts disabled' };
     }
     const sym = info.symbol || 'ASSET';
-    const signature = `BE_${sym}_${info.orderId || info.entryPrice}`;
+    const stageTag = info.lockTag || String(info.newSl || 'BE');
+    const signature = `BE_${sym}_${info.orderId || info.entryPrice}_${stageTag}`;
     const lastSent = sentSignatures.get(signature);
     const now = Date.now();
     if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
-        return { skipped: true, reason: 'Breakeven alert already delivered' };
+        return { skipped: true, reason: 'SL protection alert already delivered' };
     }
     sentSignatures.set(signature, now);
 
+    const lockLabel = info.lockLabel || '+1.0R Hit -> +0.1R Risk-Free';
+    const lockRNum = Number(info.lockR);
+    const footerNote = Number.isFinite(lockRNum) && lockRNum >= 1.0
+        ? `Profit locked (+${lockRNum.toFixed(1)}R guaranteed) — 100% position still targeting 1:3 TP.`
+        : Number.isFinite(lockRNum) && lockRNum < 0
+        ? `Downside cut to ${lockRNum.toFixed(1)}R — remaining room preserved for 1:3 Target.`
+        : `Risk eliminated — position is now risk-free running toward 1:3 Target.`;
+
     const text =
-`🛡️ *Delta Breakeven Lock Activated (+1R Hit)*
+`🛡️ *Delta SL Trail Activated (${lockLabel})*
 
 • Asset: *${sym}*
 • Direction: *${info.side === 'BUY' ? 'LONG' : 'SHORT'}*
 • Entry Price: *$${info.entryPrice}*
-• Old Stop-Loss: *$${info.oldSl}*
-• New Protected SL: *$${info.newSl}* (+0.1R Fee-Covered)
+• Previous Stop-Loss: *$${info.oldSl}*
+• New Protected SL: *$${info.newSl}*
 • Target (3R): *$${info.tp || 'Active'}*
 
-Risk eliminated — position is now risk-free running toward 1:3 Target.`;
+${footerNote}`;
 
     const results = [];
     for (const r of activeRecipients.filter(x => x.enabled !== false)) {
-        const res = await sendOrQueueMessage(r, text, 'Breakeven Lock Alert');
+        const res = await sendOrQueueMessage(r, text, 'SL Trail Lock Alert');
         results.push(res);
     }
     return { success: true, formatted_message: text, results };

@@ -78,7 +78,9 @@ function loadConfig() {
         risk: {
             max_daily_trades: 'unlimited',
             default_rrr: 3,
-            capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 5.0
+            capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 5.0,
+            multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
+            half_risk_shield: process.env.HALF_RISK_SHIELD === 'true'
         },
         whatsapp: {
             enabled: true,
@@ -1837,6 +1839,12 @@ function startServer() {
                     }
                     if (patch.maxLeverage !== undefined) {
                         fileConf.risk.max_leverage_cap = Number(patch.maxLeverage) || 50;
+                    }
+                    if (patch.multiStepTrailingEnabled !== undefined) {
+                        fileConf.risk.multi_step_trailing = Boolean(patch.multiStepTrailingEnabled);
+                    }
+                    if (patch.halfRiskShieldEnabled !== undefined) {
+                        fileConf.risk.half_risk_shield = Boolean(patch.halfRiskShieldEnabled);
                     }
                     fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileConf, null, 2));
                     res.writeHead(200, { 'Content-Type': 'application/json' });

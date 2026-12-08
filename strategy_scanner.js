@@ -551,8 +551,13 @@ class StrategyScanner {
                     : Math.abs(pos.entryPrice - oldSl);
                 if (oneR <= 0) continue;
 
-                const alreadyProtected = pos.side === 'BUY' ? oldSl >= pos.entryPrice : oldSl <= pos.entryPrice;
-                if (alreadyProtected) continue;
+                const isBuy = pos.side === 'BUY';
+                const currentLockR = isBuy
+                    ? (oldSl - pos.entryPrice) / oneR
+                    : (pos.entryPrice - oldSl) / oneR;
+
+                // Keep tracking until final Stage 3 Lock (+1.8R) or TP hit
+                if (currentLockR >= 1.75) continue;
 
                 const list = newMap.get(sym) || [];
                 list.push({
@@ -563,9 +568,10 @@ class StrategyScanner {
                     slOrderId: Number(slOrder.id),
                     slLimitPrice: slOrder.limit_price ? parseFloat(slOrder.limit_price) : null,
                     oldSl,
+                    currentSl: oldSl,
+                    currentLockR,
                     oneR,
-                    tpPrice: tpPrice || null,
-                    movedBe: false
+                    tpPrice: tpPrice || null
                 });
                 newMap.set(sym, list);
             }
@@ -584,31 +590,68 @@ class StrategyScanner {
     }
 
     /**
-     * Triggered on every live WebSocket tick: moves Stop-Loss to +0.1R Breakeven once price reaches +1R
+     * Triggered on every live WebSocket tick:
+     * - Multi-Step Trailing SL (Default ON):
+     *     +1.2R hit -> SL to +0.1R (Risk-Free)
+     *     +2.0R hit -> SL to +1.0R (+1R Locked)
+     *     +2.6R hit -> SL to +1.8R (+1.8R Locked, full 1:3 TP at +3.0R)
+     * - Half-Risk Shield (Optional Toggle, Default OFF):
+     *     +0.75R hit -> SL to -0.5R (Cuts early failures in half)
      */
     async checkPositionBreakevenOnTick(sym, livePrice) {
         const list = this.trackedPositions.get(sym);
         if (!list || list.length === 0) return;
 
+        const config = loadConfig();
+        const multiStepEnabled = config.risk?.multi_step_trailing !== false;
+        const halfShieldEnabled = config.risk?.half_risk_shield === true;
+
         for (const item of list) {
-            if (item.movedBe || this.breakevenLocks.has(item.slOrderId)) continue;
+            if (this.breakevenLocks.has(item.slOrderId)) continue;
 
-            const triggerReached = item.side === 'BUY'
-                ? livePrice >= (item.entryPrice + item.oneR)
-                : livePrice <= (item.entryPrice - item.oneR);
+            const isBuy = item.side === 'BUY';
+            const liveR = isBuy
+                ? (livePrice - item.entryPrice) / item.oneR
+                : (item.entryPrice - livePrice) / item.oneR;
 
-            if (!triggerReached) continue;
+            let targetStep = null;
+
+            if (multiStepEnabled) {
+                if (liveR >= 2.6 && item.currentLockR < 1.75) {
+                    targetStep = { triggerR: 2.6, lockR: 1.8, tag: 'STAGE3_1_8R', label: '+2.6R Hit -> +1.8R Profit Locked' };
+                } else if (liveR >= 2.0 && item.currentLockR < 0.95) {
+                    targetStep = { triggerR: 2.0, lockR: 1.0, tag: 'STAGE2_1_0R', label: '+2.0R Hit -> +1.0R Profit Locked' };
+                } else if (liveR >= 1.2 && item.currentLockR < 0.05) {
+                    targetStep = { triggerR: 1.2, lockR: 0.1, tag: 'STAGE1_BE_0_1R', label: '+1.2R Hit -> +0.1R Risk-Free' };
+                } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
+                    targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
+                }
+            } else {
+                // Classic single-step +1.0R -> +0.1R Breakeven (plus optional Half-Risk Shield)
+                if (liveR >= 1.0 && item.currentLockR < 0.05) {
+                    targetStep = { triggerR: 1.0, lockR: 0.1, tag: 'CLASSIC_BE_0_1R', label: '+1.0R Hit -> +0.1R Risk-Free' };
+                } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
+                    targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
+                }
+            }
+
+            if (!targetStep) continue;
+
+            const decimals = item.entryPrice < 5 ? 4 : item.entryPrice < 200 ? 3 : 2;
+            const newSlRaw = isBuy
+                ? item.entryPrice + (item.oneR * targetStep.lockR)
+                : item.entryPrice - (item.oneR * targetStep.lockR);
+            const newSl = parseFloat(newSlRaw.toFixed(decimals));
+
+            // Safety check: NEVER widen/worsen an existing Stop-Loss
+            const improvesSl = isBuy ? newSl > item.currentSl : newSl < item.currentSl;
+            if (!improvesSl) {
+                item.currentLockR = Math.max(item.currentLockR, targetStep.lockR);
+                continue;
+            }
 
             this.breakevenLocks.add(item.slOrderId);
             try {
-                const lockOffset = item.oneR * 0.10; // Lock +0.1R above entry to cover exchange fees
-                const decimals = item.entryPrice < 5 ? 4 : item.entryPrice < 200 ? 3 : 2;
-                const newSlRaw = item.side === 'BUY'
-                    ? item.entryPrice + lockOffset
-                    : item.entryPrice - lockOffset;
-                const newSl = parseFloat(newSlRaw.toFixed(decimals));
-
-                const config = loadConfig();
                 const res = await editDeltaStopLossOrder(config, {
                     orderId: item.slOrderId,
                     productId: item.productId,
@@ -617,19 +660,24 @@ class StrategyScanner {
                 });
 
                 if (res.success) {
-                    item.movedBe = true;
-                    this.logMessage(`🛡️ [BREAKEVEN LOCK - ${sym}] +1R reached ($${livePrice})! Moved SL #${item.slOrderId} from $${item.oldSl} -> $${newSl} (+0.1R protected).`);
+                    const prevSl = item.currentSl;
+                    item.currentSl = newSl;
+                    item.currentLockR = targetStep.lockR;
+                    this.logMessage(`🛡️ [SL TRAIL LOCK - ${sym}] ${targetStep.label} (Live $${livePrice})! Moved SL #${item.slOrderId} from $${prevSl} -> $${newSl}.`);
                     sendWhatsAppBreakevenAlert({
                         symbol: sym,
                         side: item.side,
                         orderId: item.slOrderId,
                         entryPrice: item.entryPrice,
-                        oldSl: item.oldSl,
+                        oldSl: prevSl,
                         newSl,
-                        tp: item.tpPrice
+                        tp: item.tpPrice,
+                        lockTag: targetStep.tag,
+                        lockLabel: targetStep.label,
+                        lockR: targetStep.lockR
                     }).catch(() => {});
                 } else {
-                    this.logMessage(`⚠️ [BREAKEVEN EDIT SKIPPED - ${sym}] Delta SL edit failed: ${res.error}`);
+                    this.logMessage(`⚠️ [SL TRAIL EDIT SKIPPED - ${sym}] Delta SL edit failed: ${res.error}`);
                 }
             } finally {
                 this.breakevenLocks.delete(item.slOrderId);
@@ -1449,6 +1497,7 @@ class StrategyScanner {
             };
         });
 
+        const liveConf = loadConfig();
         return {
             ...baseStatus,
             running: this.isRunning,
@@ -1456,6 +1505,12 @@ class StrategyScanner {
             wsLastTickAt: this.wsLastTickAt,
             executionMode: 'REALTIME_WS_60S_CANDLES',
             scanIntervalSeconds: Math.round(this.intervalMs / 1000),
+            riskPolicy: {
+                capitalRiskPercent: Number(liveConf.risk?.capital_risk_percent || 5.0),
+                maxLeverage: Number(liveConf.risk?.max_leverage_cap || 50),
+                multiStepTrailingEnabled: liveConf.risk?.multi_step_trailing !== false,
+                halfRiskShieldEnabled: liveConf.risk?.half_risk_shield === true
+            },
             livePrices: livePricesObj,
             forexSpotPrices: forexSpotPricesObj,
             assetSummaries,
