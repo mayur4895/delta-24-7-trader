@@ -166,19 +166,15 @@ function processSignal({
     let finalTp = bracket.takeProfit;
     let finalRrr = bracket.rrr;
 
-    // If signal provided its own TP, verify it satisfies 1:2 to 1:4 strict bounds
+    // If signal provided its own TP, keep it if within 1:2..1:4; if live fill shifted RRR out of bounds,
+    // dynamically re-anchor TP at target RRR (bracket.takeProfit) so valid deeper zone fills aren't rejected.
     if (takeProfit != null && takeProfit > 0) {
         const rewardDist = Math.abs(takeProfit - entryPrice);
         const actualRrr = parseFloat((rewardDist / bracket.riskDist).toFixed(2));
-        if (actualRrr < MIN_RRR || actualRrr > MAX_RRR) {
-            return {
-                status: 'REJECTED',
-                reason: `RRR_OUT_OF_BOUNDS: Provided TP yields 1:${actualRrr}, but RRR must be strictly between 1:2 and 1:4 (target 1:3).`,
-                timestamp_utc: utcNow
-            };
+        if (actualRrr >= MIN_RRR && actualRrr <= MAX_RRR) {
+            finalTp = takeProfit;
+            finalRrr = actualRrr;
         }
-        finalTp = takeProfit;
-        finalRrr = actualRrr;
     }
 
     // 4. Generate Delta Exchange Payload

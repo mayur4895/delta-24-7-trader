@@ -46,7 +46,7 @@ const PROXIMITY_ALERT_PCT = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15'
 
 function isGoldOrSilverAsset(sym) {
     const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SLVONUSD';
+    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SLVONUSD' || clean === 'GOLD' || clean === 'SILVER';
 }
 
 class StrategyScanner {
@@ -265,11 +265,17 @@ class StrategyScanner {
         const isBullishTrend = trend === 'BULLISH';
         const isBearishTrend = trend === 'BEARISH';
 
-        // 2. Identify Fresh Institutional Supply & Demand Zones
+        // 2. Identify Fresh Institutional Supply & Demand Zones (V6 Smart Hybrid)
+        const isMetal = isGoldOrSilverAsset(targetSymbol);
+        const atrBufferMult = isMetal ? 0.35 : 0.25;
+        const targetRrr = isMetal ? 2.5 : 3.0;
+        const rrrLabel = isMetal ? '1:2.5' : '1:3';
         const detectedZones = [];
-        const maxRiskPct = resolution === '240' ? 5.0 : (resolution === '60' ? 2.5 : 1.5);
+        const maxRiskPct = resolution === '240' ? 5.0 : (resolution === '60' ? 2.5 : 2.0);
+        const maxAgeBars = resolution === '15' ? 250 : 120;
+        const zoneStartIdx = Math.max(3, closedIdx - maxAgeBars);
 
-        for (let i = 3; i <= closedIdx; i++) {
+        for (let i = zoneStartIdx; i <= closedIdx; i++) {
             const p1 = candles[i - 1]; // Displacement candle
             const base = candles[i - 2]; // Base candle
             const atr = atrs[i - 1];
@@ -277,25 +283,31 @@ class StrategyScanner {
 
             // Demand Zone (Bullish base before explosive expansion)
             if (p1.close > p1.open && p1Body >= atr * 1.5 && p1.close > base.high) {
-                const sl = parseFloat((base.low - (base.low * 0.0008)).toFixed(4));
-                const entry = parseFloat(Math.max(base.open, base.close).toFixed(4));
+                const top = parseFloat(Math.max(base.open, base.close).toFixed(4));
+                const bottom = parseFloat(base.low.toFixed(4));
+                const entry = isMetal
+                    ? parseFloat((bottom + (top - bottom) * 0.35).toFixed(4))
+                    : top;
+                const sl = parseFloat((base.low - (atr * atrBufferMult)).toFixed(4));
                 const risk = Math.abs(entry - sl);
                 const riskPct = (risk / entry) * 100;
 
-                if (risk > 0 && riskPct <= maxRiskPct && risk <= atr * 2.5) {
-                    const tp = parseFloat((entry + (risk * 3)).toFixed(4));
+                if (risk > 0 && riskPct <= maxRiskPct && risk <= atr * 3.0) {
+                    const tp = parseFloat((entry + (risk * targetRrr)).toFixed(4));
                     const tradeClass = this.classifyTrade(riskPct, resolution);
 
                     detectedZones.push({
                         type: 'DEMAND',
                         side: 'BUY',
-                        top: Math.max(base.open, base.close),
-                        bottom: base.low,
+                        top,
+                        bottom,
                         sl: sl,
                         entryLimit: entry,
                         tp: tp,
+                        rrrNum: targetRrr,
+                        rrrLabel,
                         riskDist: parseFloat(risk.toFixed(4)),
-                        rewardDist: parseFloat((risk * 3).toFixed(4)),
+                        rewardDist: parseFloat((risk * targetRrr).toFixed(4)),
                         riskPct: parseFloat(riskPct.toFixed(2)),
                         tradeCategory: tradeClass.category,
                         expectedDuration: tradeClass.duration,
@@ -309,25 +321,31 @@ class StrategyScanner {
 
             // Supply Zone (Bearish base before explosive plunge)
             if (p1.open > p1.close && p1Body >= atr * 1.5 && p1.close < base.low) {
-                const sl = parseFloat((base.high + (base.high * 0.0008)).toFixed(4));
-                const entry = parseFloat(Math.min(base.open, base.close).toFixed(4));
+                const top = parseFloat(base.high.toFixed(4));
+                const bottom = parseFloat(Math.min(base.open, base.close).toFixed(4));
+                const entry = isMetal
+                    ? parseFloat((top - (top - bottom) * 0.35).toFixed(4))
+                    : bottom;
+                const sl = parseFloat((base.high + (atr * atrBufferMult)).toFixed(4));
                 const risk = Math.abs(sl - entry);
                 const riskPct = (risk / entry) * 100;
 
-                if (risk > 0 && riskPct <= maxRiskPct && risk <= atr * 2.5) {
-                    const tp = parseFloat((entry - (risk * 3)).toFixed(4));
+                if (risk > 0 && riskPct <= maxRiskPct && risk <= atr * 3.0) {
+                    const tp = parseFloat((entry - (risk * targetRrr)).toFixed(4));
                     const tradeClass = this.classifyTrade(riskPct, resolution);
 
                     detectedZones.push({
                         type: 'SUPPLY',
                         side: 'SELL',
-                        top: base.high,
-                        bottom: Math.min(base.open, base.close),
+                        top,
+                        bottom,
                         sl: sl,
                         entryLimit: entry,
                         tp: tp,
+                        rrrNum: targetRrr,
+                        rrrLabel,
                         riskDist: parseFloat(risk.toFixed(4)),
-                        rewardDist: parseFloat((risk * 3).toFixed(4)),
+                        rewardDist: parseFloat((risk * targetRrr).toFixed(4)),
                         riskPct: parseFloat(riskPct.toFixed(2)),
                         tradeCategory: tradeClass.category,
                         expectedDuration: tradeClass.duration,
@@ -340,14 +358,14 @@ class StrategyScanner {
             }
         }
 
-        // Check zone mitigation strictly AFTER zone formation candle
+        // Check zone mitigation strictly AFTER zone formation candle against V6 target entry level
         for (let z = 0; z < detectedZones.length; z++) {
             const zone = detectedZones[z];
             for (let k = zone.createdIdx + 1; k < closedIdx; k++) {
-                if (zone.type === 'DEMAND' && candles[k].low <= zone.top) {
+                if (zone.type === 'DEMAND' && candles[k].low <= zone.entryLimit) {
                     zone.mitigated = true;
                 }
-                if (zone.type === 'SUPPLY' && candles[k].high >= zone.bottom) {
+                if (zone.type === 'SUPPLY' && candles[k].high >= zone.entryLimit) {
                     zone.mitigated = true;
                 }
             }
@@ -370,36 +388,36 @@ class StrategyScanner {
             distUsd = parseFloat(Math.abs(currentPrice - freshDemand.entryLimit).toFixed(4));
             distPct = parseFloat((((currentPrice - freshDemand.entryLimit) / currentPrice) * 100).toFixed(2));
 
-            // Institutional Edge Retest + Anti-Invalidation Guard (price must still hold above SL)
-            const touchedDemand = ((closedCandle.low <= freshDemand.top && closedCandle.close > freshDemand.sl) ||
-                                   (liveCandle.low <= freshDemand.top && currentPrice > freshDemand.sl)) &&
+            // Institutional V6 Hybrid Retest + Anti-Invalidation Guard (price must tap target entry & hold above SL)
+            const touchedDemand = ((closedCandle.low <= freshDemand.entryLimit && closedCandle.close > freshDemand.sl) ||
+                                   (liveCandle.low <= freshDemand.entryLimit && currentPrice > freshDemand.sl)) &&
                                   currentPrice > freshDemand.sl;
             if (touchedDemand) {
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: RETEST CONFIRMED';
-                simpleExplanation = `${tfLabel} Bullish confluence (50/200 EMA + 4H aligned). Price tapped Demand Zone ($${freshDemand.entryLimit.toFixed(2)}). 1:3 RRR long with +1R Breakeven Lock ready.`;
+                simpleExplanation = `${tfLabel} V6 Bullish confluence (50/200 EMA + 4H aligned). Price tapped Demand Entry ($${freshDemand.entryLimit.toFixed(2)}). ${rrrLabel} RRR (+1.15R BE) long ready.`;
             } else {
                 setupStatus = 'WAITING_FOR_RETEST';
                 setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR PULLBACK';
-                simpleExplanation = `${tfLabel} Bullish confluence (above 50/200 EMA & 4H aligned). Fresh Demand Zone at $${freshDemand.entryLimit.toFixed(2)} (SL: $${freshDemand.sl.toFixed(2)} | TP: $${freshDemand.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) above zone.`;
+                simpleExplanation = `${tfLabel} V6 Bullish confluence (above 50/200 EMA & 4H aligned). Fresh Demand Entry at $${freshDemand.entryLimit.toFixed(2)} (SL: $${freshDemand.sl.toFixed(2)} | TP: $${freshDemand.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) above entry.`;
             }
         } else if (isBearishTrend && freshSupply) {
             targetZone = freshSupply;
             distUsd = parseFloat(Math.abs(freshSupply.entryLimit - currentPrice).toFixed(4));
             distPct = parseFloat((((freshSupply.entryLimit - currentPrice) / currentPrice) * 100).toFixed(2));
 
-            // Institutional Edge Retest + Anti-Invalidation Guard (price must still hold below SL)
-            const touchedSupply = ((closedCandle.high >= freshSupply.bottom && closedCandle.close < freshSupply.sl) ||
-                                   (liveCandle.high >= freshSupply.bottom && currentPrice < freshSupply.sl)) &&
+            // Institutional V6 Hybrid Retest + Anti-Invalidation Guard (price must tap target entry & hold below SL)
+            const touchedSupply = ((closedCandle.high >= freshSupply.entryLimit && closedCandle.close < freshSupply.sl) ||
+                                   (liveCandle.high >= freshSupply.entryLimit && currentPrice < freshSupply.sl)) &&
                                   currentPrice < freshSupply.sl;
             if (touchedSupply) {
                 setupStatus = 'READY_FOR_EXECUTION';
                 setupStatusLabel = '🟢 SETUP READY: RETEST CONFIRMED';
-                simpleExplanation = `${tfLabel} Bearish confluence (50/200 EMA + 4H aligned). Price tapped Supply Zone ($${freshSupply.entryLimit.toFixed(2)}). 1:3 RRR short with +1R Breakeven Lock ready.`;
+                simpleExplanation = `${tfLabel} V6 Bearish confluence (50/200 EMA + 4H aligned). Price tapped Supply Entry ($${freshSupply.entryLimit.toFixed(2)}). ${rrrLabel} RRR (+1.15R BE) short ready.`;
             } else {
                 setupStatus = 'WAITING_FOR_RETEST';
                 setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR RALLY';
-                simpleExplanation = `${tfLabel} Bearish confluence (below 50/200 EMA & 4H aligned). Fresh Supply Zone at $${freshSupply.entryLimit.toFixed(2)} (SL: $${freshSupply.sl.toFixed(2)} | TP: $${freshSupply.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) below zone.`;
+                simpleExplanation = `${tfLabel} V6 Bearish confluence (below 50/200 EMA & 4H aligned). Fresh Supply Entry at $${freshSupply.entryLimit.toFixed(2)} (SL: $${freshSupply.sl.toFixed(2)} | TP: $${freshSupply.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) below entry.`;
             }
         } else if (trend === 'NEUTRAL') {
             setupStatus = 'NO_DISPLACEMENT_ZONE';
@@ -446,7 +464,9 @@ class StrategyScanner {
                 tradeCategory: targetZone.tradeCategory || this.classifyTrade(0.5, resolution).category,
                 expectedDuration: targetZone.expectedDuration || this.classifyTrade(0.5, resolution).duration,
                 timeframe: targetZone.timeframe || tfLabel,
-                rrr: '1:3 (+1R BE)',
+                rrr: `${rrrLabel} (+1.15R BE)`,
+                rrrNum: targetRrr,
+                rrrLabel,
                 distanceUsd: distUsd,
                 distancePct: distPct
             } : null,
@@ -617,12 +637,12 @@ class StrategyScanner {
             let targetStep = null;
 
             if (multiStepEnabled) {
-                if (liveR >= 2.6 && item.currentLockR < 1.75) {
-                    targetStep = { triggerR: 2.6, lockR: 1.8, tag: 'STAGE3_1_8R', label: '+2.6R Hit -> +1.8R Profit Locked' };
-                } else if (liveR >= 2.0 && item.currentLockR < 0.95) {
-                    targetStep = { triggerR: 2.0, lockR: 1.0, tag: 'STAGE2_1_0R', label: '+2.0R Hit -> +1.0R Profit Locked' };
-                } else if (liveR >= 1.2 && item.currentLockR < 0.05) {
-                    targetStep = { triggerR: 1.2, lockR: 0.1, tag: 'STAGE1_BE_0_1R', label: '+1.2R Hit -> +0.1R Risk-Free' };
+                if (liveR >= 2.55 && item.currentLockR < 1.75) {
+                    targetStep = { triggerR: 2.55, lockR: 1.8, tag: 'STAGE3_1_8R', label: '+2.55R Hit -> +1.8R Profit Locked' };
+                } else if (liveR >= 1.95 && item.currentLockR < 0.95) {
+                    targetStep = { triggerR: 1.95, lockR: 1.0, tag: 'STAGE2_1_0R', label: '+1.95R Hit -> +1.0R Profit Locked' };
+                } else if (liveR >= 1.15 && item.currentLockR < 0.05) {
+                    targetStep = { triggerR: 1.15, lockR: 0.1, tag: 'STAGE1_BE_0_1R', label: '+1.15R Hit -> +0.1R Risk-Free' };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
@@ -934,8 +954,8 @@ class StrategyScanner {
             if (isForexAnalysisSymbol(sym)) {
                 const livePx = Number(this.forexSpotPrices?.get(sym) || this.livePrices?.get(sym) || triggerPrice);
                 const entryTarget = Number(zone.entryLimit || livePx);
-                const atDemandPoint = zone.side === 'BUY' && livePx <= (zone.top ?? entryTarget) * 1.0008 && livePx > zone.sl;
-                const atSupplyPoint = zone.side === 'SELL' && livePx >= (zone.bottom ?? entryTarget) * 0.9992 && livePx < zone.sl;
+                const atDemandPoint = zone.side === 'BUY' && livePx <= entryTarget * 1.0008 && livePx > zone.sl;
+                const atSupplyPoint = zone.side === 'SELL' && livePx >= entryTarget * 0.9992 && livePx < zone.sl;
                 if (!atDemandPoint && !atSupplyPoint) {
                     this.executedZones.delete(zoneKey);
                     this.logMessage(`⏭️ [FOREX WAIT - ${sym}] Live OANDA $${livePx} is not at execution point ($${entryTarget}); alert deferred until actual tap.`);
@@ -1107,13 +1127,16 @@ class StrategyScanner {
             const actualSize = execResult?.steps?.margin_and_sizing_check?.lot_size || 1;
             const actualLev = parseInt(String(execResult?.steps?.margin_and_sizing_check?.leverage || effectiveLeverage), 10) || effectiveLeverage;
 
+            const finalTp = Number(execResult?.steps?.signal_and_risk_filter?.trade_details?.take_profit || zone.tp);
+            const rrrText = zone.rrrLabel || (isGoldOrSilverAsset(sym) ? '1:2.5' : '1:3');
+
             this.recordExecutionAudit({
                 symbol: sym,
                 side: zone.side,
                 tradeCategory: zone.tradeCategory,
                 entryPrice: triggerPrice,
                 stopLoss: zone.sl,
-                takeProfit: zone.tp,
+                takeProfit: finalTp,
                 size: actualSize,
                 leverage: actualLev,
                 orderId: finalOrderId,
@@ -1135,8 +1158,8 @@ class StrategyScanner {
                         expected_duration: zone.expectedDuration,
                         entry_price: triggerPrice,
                         stop_loss: zone.sl,
-                        take_profit: zone.tp,
-                        rrr: '1:3',
+                        take_profit: finalTp,
+                        rrr: rrrText,
                         capital_risk_percent: `${customRiskPct.toFixed(1)}%`,
                         is_rejected: !isExecuted,
                         status: isExecuted ? 'EXECUTED' : 'REJECTED',
@@ -1319,14 +1342,14 @@ class StrategyScanner {
 
         if (!this.isRunning || this.executingSymbols.has(sym)) return;
 
-        // Variant D: Auto-execute 15M Institutional Zone Retests only (4H Swing & 1H excluded)
+        // Variant D + V6 Smart Hybrid: Auto-execute 15M Institutional Zone Retests (Metals Lower 35%, Crypto Edge)
         const execFrames = [cached.scalp15m].filter(Boolean);
         for (const tf of execFrames) {
             const z = tf.targetZone;
             if (tf.setupStatus === 'WAITING_FOR_RETEST' && z) {
-                // Anti-invalidation guard: must be inside zone AND strictly inside SL (no blown wicks)
-                const hitDemand = z.type === 'DEMAND' && z.top !== undefined && livePrice <= z.top && livePrice > z.sl;
-                const hitSupply = z.type === 'SUPPLY' && z.bottom !== undefined && livePrice >= z.bottom && livePrice < z.sl;
+                // Anti-invalidation guard: must reach target entryLimit AND stay strictly inside SL
+                const hitDemand = z.type === 'DEMAND' && z.entryLimit !== undefined && livePrice <= z.entryLimit && livePrice > z.sl;
+                const hitSupply = z.type === 'SUPPLY' && z.entryLimit !== undefined && livePrice >= z.entryLimit && livePrice < z.sl;
 
                 if (hitDemand || hitSupply) {
                     tf.setupStatus = 'READY_FOR_EXECUTION';
@@ -1379,13 +1402,15 @@ class StrategyScanner {
             balance = balRes.success ? balRes.available_balance : 0;
         }
 
+        const isMetal = isGoldOrSilverAsset(sym);
+        const rrrTarget = Number(zone.rrrNum) || (isMetal ? 2.5 : 3);
         const payload = {
             symbol: sym,
             side: zone.side,
             entry_price: entryPrice,
             stop_loss: zone.sl,
             take_profit: zone.tp,
-            rrr: 3,
+            rrr: rrrTarget,
             size: 1, // Auto-sized for margin safety
             leverage: customLeverage || 10,
             account_balance: balance,
