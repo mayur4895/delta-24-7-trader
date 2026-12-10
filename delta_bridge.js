@@ -221,13 +221,101 @@ async function saveRuntimeDeltaKeys(apiKey, apiSecret, environment = 'live_india
     }
 }
 
+async function loadActiveTradingAccountsFromDb() {
+    const baseConf = loadConfig();
+    const accounts = [];
+    const seenKeys = new Set();
+    const seenUsers = new Set();
+    let adminFallbackUserId = null;
+
+    const pool = getPool();
+    if (pool) {
+        try {
+            const adminRes = await pool.query(
+                `SELECT id FROM "User" WHERE role = 'ADMIN' ORDER BY "createdAt" ASC LIMIT 1`
+            );
+            if (adminRes.rows.length > 0) {
+                adminFallbackUserId = adminRes.rows[0].id;
+            } else {
+                const anyRes = await pool.query('SELECT id FROM "User" ORDER BY "createdAt" ASC LIMIT 1');
+                if (anyRes.rows.length > 0) adminFallbackUserId = anyRes.rows[0].id;
+            }
+
+            const res = await pool.query(
+                `SELECT u.id AS "userId", u.email, u.role,
+                        k."encryptedApiKey", k."encryptedApiSecret",
+                        sc."autoTradeEnabled", sc."maxLeverage", sc."capitalRiskPercent"
+                 FROM "User" u
+                 JOIN "UserExchangeKey" k ON k."userId" = u.id AND k."isValid" = true
+                 LEFT JOIN "UserStrategyConfig" sc ON sc."userId" = u.id
+                 WHERE u.role IN ('ADMIN', 'TRADER')
+                 ORDER BY CASE WHEN u.role = 'ADMIN' THEN 0 ELSE 1 END, k."createdAt" DESC`
+            );
+
+            for (const row of res.rows) {
+                if (seenUsers.has(row.userId)) continue;
+                seenUsers.add(row.userId);
+
+                // If user explicitly paused auto-trading in their personal dashboard, skip them
+                if (row.autoTradeEnabled === false) continue;
+
+                const decKey = decryptVaultValueIfPossible(row.encryptedApiKey);
+                const decSecret = decryptVaultValueIfPossible(row.encryptedApiSecret);
+                if (!decKey || !decSecret) continue;
+                if (seenKeys.has(decKey)) continue;
+                seenKeys.add(decKey);
+
+                accounts.push({
+                    userId: row.userId,
+                    email: row.email,
+                    role: row.role,
+                    api_key: decKey,
+                    api_secret: decSecret,
+                    environment: baseConf.delta?.environment || 'live_india',
+                    max_leverage: Number(row.maxLeverage) || Number(baseConf.risk?.max_leverage_cap) || 50,
+                    capital_risk_percent: Number(row.capitalRiskPercent) || Number(baseConf.risk?.capital_risk_percent) || 5.0
+                });
+            }
+        } catch (err) {
+            console.warn('[Delta Bridge] loadActiveTradingAccountsFromDb error:', err.message);
+        }
+    }
+
+    // Ensure Master Admin runtime/env key executes if no Admin Vault row decrypted above
+    const hasAdminAcct = accounts.some(a => a.role === 'ADMIN');
+    if (!hasAdminAcct && baseConf.delta?.api_key && baseConf.delta?.api_secret && !seenKeys.has(baseConf.delta.api_key)) {
+        accounts.unshift({
+            userId: adminFallbackUserId,
+            email: 'admin@deltaflow.ai',
+            role: 'ADMIN',
+            api_key: baseConf.delta.api_key,
+            api_secret: baseConf.delta.api_secret,
+            environment: baseConf.delta.environment || 'live_india',
+            max_leverage: Number(baseConf.risk?.max_leverage_cap) || 50,
+            capital_risk_percent: Number(baseConf.risk?.capital_risk_percent) || 5.0
+        });
+    }
+
+    return accounts;
+}
+
 async function recordExecutionAuditToDb(entry) {
     const pool = getPool();
     if (!pool) return null;
     try {
-        const userRes = await pool.query('SELECT id FROM "User" ORDER BY "createdAt" ASC LIMIT 1');
-        if (!userRes.rows.length) return null;
-        const userId = userRes.rows[0].id;
+        let userId = entry.userId || null;
+        if (!userId) {
+            const userRes = await pool.query(
+                `SELECT id FROM "User" WHERE role = 'ADMIN' ORDER BY "createdAt" ASC LIMIT 1`
+            );
+            if (userRes.rows.length) {
+                userId = userRes.rows[0].id;
+            } else {
+                const anyRes = await pool.query('SELECT id FROM "User" ORDER BY "createdAt" ASC LIMIT 1');
+                if (!anyRes.rows.length) return null;
+                userId = anyRes.rows[0].id;
+            }
+        }
         const rowId = `bot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
         await pool.query(
             `INSERT INTO "TradeExecutionLog"
@@ -261,9 +349,11 @@ async function getRecentExecutionAuditFromDb(limit = 40) {
     if (!pool) return [];
     try {
         const res = await pool.query(
-            `SELECT id, symbol, side, "tradeCategory", "entryPrice", "stopLoss", "takeProfit", size, leverage, "deltaOrderId", status, "errorMessage", "createdAt"
-             FROM "TradeExecutionLog"
-             ORDER BY "createdAt" DESC
+            `SELECT t.id, t.symbol, t.side, t."tradeCategory", t."entryPrice", t."stopLoss", t."takeProfit", t.size, t.leverage, t."deltaOrderId", t.status, t."errorMessage", t."createdAt"
+             FROM "TradeExecutionLog" t
+             LEFT JOIN "User" u ON u.id = t."userId"
+             WHERE COALESCE(u.role, 'ADMIN') = 'ADMIN' OR t."userId" = 'demo_user'
+             ORDER BY t."createdAt" DESC
              LIMIT $1`,
             [Math.min(Math.max(1, Number(limit) || 40), 250)]
         );
@@ -797,8 +887,27 @@ async function sendDeltaOrder(deltaPayload, config) {
     return await executeDeltaApiCall(primaryHost, deltaPayload, config);
 }
 
-async function handleTradeSignal(signalData) {
-    const config = loadConfig();
+async function handleTradeSignal(signalData, accountOverride = null) {
+    const globalConfig = loadConfig();
+    const config = accountOverride
+        ? {
+              ...globalConfig,
+              delta: {
+                  ...globalConfig.delta,
+                  api_key: accountOverride.api_key || accountOverride.delta?.api_key || globalConfig.delta.api_key,
+                  api_secret: accountOverride.api_secret || accountOverride.delta?.api_secret || globalConfig.delta.api_secret,
+                  environment: accountOverride.environment || accountOverride.delta?.environment || globalConfig.delta.environment,
+                  auto_execute: true
+              },
+              risk: {
+                  ...globalConfig.risk,
+                  capital_risk_percent:
+                      accountOverride.capital_risk_percent ??
+                      accountOverride.risk?.capital_risk_percent ??
+                      globalConfig.risk?.capital_risk_percent
+              }
+          }
+        : globalConfig;
     const results = {
         received_at: new Date().toISOString(),
         steps: {}
@@ -928,6 +1037,10 @@ async function handleTradeSignal(signalData) {
 
     // 5. Order Dispatch to Delta Exchange (Sync Leverage First)
     if (config.delta.auto_execute) {
+        const maxLevAccount = accountOverride?.max_leverage ? Number(accountOverride.max_leverage) : 100;
+        if (maxLevAccount > 0 && leverage > maxLevAccount) {
+            leverage = maxLevAccount;
+        }
         const primaryHost = getDeltaBaseUrl(config.delta.environment);
         const prodId = await getProductId(primaryHost, signalData.symbol || 'XRPUSD');
         
@@ -3529,6 +3642,7 @@ module.exports = {
     cancelDeltaOrder,
     editDeltaStopLossOrder,
     calculateAdaptiveLeverage,
+    loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
     getRecentExecutionAuditFromDb
 };

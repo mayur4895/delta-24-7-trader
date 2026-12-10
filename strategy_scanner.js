@@ -26,6 +26,7 @@ const {
     getContractMultiplier,
     maxExchangeLeverage,
     calculateAdaptiveLeverage,
+    loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
     getRecentExecutionAuditFromDb
 } = require('./delta_bridge');
@@ -529,88 +530,102 @@ class StrategyScanner {
     }
 
     /**
-     * Refresh active open Delta positions & attach reduce-only Stop-Loss order IDs for +1R Breakeven tracking
+     * Refresh active open Delta positions & attach reduce-only Stop-Loss order IDs for all active accounts (Admin + Trader #2)
      */
     async refreshOpenPositionsForBreakeven() {
         try {
-            const config = loadConfig();
-            if (!config.delta.api_key || !config.delta.api_secret) return;
-
-            const [posRes, ordRes] = await Promise.all([
-                fetchDeltaPositions(config),
-                fetchDeltaOrders(config)
-            ]);
-            if (!posRes.success || !ordRes.success) return;
+            const accounts = await loadActiveTradingAccountsFromDb().catch(() => []);
+            const targetAccounts = accounts.length > 0
+                ? accounts.map(a => ({
+                      userId: a.userId || 'admin',
+                      role: a.role || 'ADMIN',
+                      config: { delta: { api_key: a.api_key, api_secret: a.api_secret, environment: a.environment || 'live_india' } }
+                  }))
+                : [{ userId: 'admin', role: 'ADMIN', config: loadConfig() }];
 
             const newMap = new Map();
-            const positions = posRes.positions || [];
-            const orders = ordRes.orders || [];
 
-            for (const pos of positions) {
-                const sym = (pos.symbol || '').toUpperCase();
-                if (!sym || !pos.entryPrice || pos.entryPrice <= 0) continue;
+            await Promise.all(
+                targetAccounts.map(async (acct) => {
+                    if (!acct.config.delta?.api_key || !acct.config.delta?.api_secret) return;
 
-                const matchingOrders = orders.filter(o =>
-                    (o.product_symbol || '').toUpperCase() === sym &&
-                    (o.reduce_only === true || String(o.reduce_only) === 'true')
-                );
+                    const [posRes, ordRes] = await Promise.all([
+                        fetchDeltaPositions(acct.config),
+                        fetchDeltaOrders(acct.config)
+                    ]);
+                    if (!posRes.success || !ordRes.success) return;
 
-                // Find active Stop-Loss order and Take-Profit order
-                let slOrder = matchingOrders.find(o => o.stop_order_type === 'stop_loss_order');
-                let tpOrder = matchingOrders.find(o => o.stop_order_type === 'take_profit_order');
+                    const positions = posRes.positions || [];
+                    const orders = ordRes.orders || [];
 
-                if (!slOrder) {
-                    slOrder = matchingOrders.find(o => {
-                        const sp = parseFloat(o.stop_price || 0);
-                        if (sp <= 0) return false;
-                        return pos.side === 'BUY' ? sp < pos.entryPrice : sp > pos.entryPrice;
-                    });
-                }
-                if (!tpOrder) {
-                    tpOrder = matchingOrders.find(o => {
-                        const sp = parseFloat(o.stop_price || o.limit_price || 0);
-                        if (sp <= 0) return false;
-                        return pos.side === 'BUY' ? sp > pos.entryPrice : sp < pos.entryPrice;
-                    });
-                }
+                    for (const pos of positions) {
+                        const sym = (pos.symbol || '').toUpperCase();
+                        if (!sym || !pos.entryPrice || pos.entryPrice <= 0) continue;
 
-                if (!slOrder || !slOrder.id || !slOrder.product_id) continue;
-                const oldSl = parseFloat(slOrder.stop_price || 0);
-                if (oldSl <= 0) continue;
+                        const matchingOrders = orders.filter(o =>
+                            (o.product_symbol || '').toUpperCase() === sym &&
+                            (o.reduce_only === true || String(o.reduce_only) === 'true')
+                        );
 
-                const tpPrice = tpOrder ? parseFloat(tpOrder.stop_price || tpOrder.limit_price || 0) : 0;
-                const oneR = tpPrice > 0
-                    ? Math.abs(tpPrice - pos.entryPrice) / 3
-                    : Math.abs(pos.entryPrice - oldSl);
-                if (oneR <= 0) continue;
+                        let slOrder = matchingOrders.find(o => o.stop_order_type === 'stop_loss_order');
+                        let tpOrder = matchingOrders.find(o => o.stop_order_type === 'take_profit_order');
 
-                const isBuy = pos.side === 'BUY';
-                const currentLockR = isBuy
-                    ? (oldSl - pos.entryPrice) / oneR
-                    : (pos.entryPrice - oldSl) / oneR;
+                        if (!slOrder) {
+                            slOrder = matchingOrders.find(o => {
+                                const sp = parseFloat(o.stop_price || 0);
+                                if (sp <= 0) return false;
+                                return pos.side === 'BUY' ? sp < pos.entryPrice : sp > pos.entryPrice;
+                            });
+                        }
+                        if (!tpOrder) {
+                            tpOrder = matchingOrders.find(o => {
+                                const sp = parseFloat(o.stop_price || o.limit_price || 0);
+                                if (sp <= 0) return false;
+                                return pos.side === 'BUY' ? sp > pos.entryPrice : sp < pos.entryPrice;
+                            });
+                        }
 
-                // Keep tracking until final Stage 3 Lock (+1.8R) or TP hit
-                if (currentLockR >= 1.75) continue;
+                        if (!slOrder || !slOrder.id || !slOrder.product_id) continue;
+                        const oldSl = parseFloat(slOrder.stop_price || 0);
+                        if (oldSl <= 0) continue;
 
-                const list = newMap.get(sym) || [];
-                list.push({
-                    symbol: sym,
-                    productId: Number(slOrder.product_id),
-                    side: pos.side,
-                    entryPrice: pos.entryPrice,
-                    slOrderId: Number(slOrder.id),
-                    slLimitPrice: slOrder.limit_price ? parseFloat(slOrder.limit_price) : null,
-                    oldSl,
-                    currentSl: oldSl,
-                    currentLockR,
-                    oneR,
-                    tpPrice: tpPrice || null
-                });
-                newMap.set(sym, list);
-            }
+                        const tpPrice = tpOrder ? parseFloat(tpOrder.stop_price || tpOrder.limit_price || 0) : 0;
+                        const oneR = tpPrice > 0
+                            ? Math.abs(tpPrice - pos.entryPrice) / (isGoldOrSilverAsset(sym) ? 2.5 : 2.8)
+                            : Math.abs(pos.entryPrice - oldSl);
+                        if (oneR <= 0) continue;
+
+                        const isBuy = pos.side === 'BUY';
+                        const currentLockR = isBuy
+                            ? (oldSl - pos.entryPrice) / oneR
+                            : (pos.entryPrice - oldSl) / oneR;
+
+                        if (currentLockR >= 1.65) continue;
+
+                        const list = newMap.get(sym) || [];
+                        list.push({
+                            symbol: sym,
+                            userId: acct.userId,
+                            role: acct.role,
+                            accountConfig: acct.config,
+                            lockKey: `${acct.userId}_${slOrder.id}`,
+                            productId: Number(slOrder.product_id),
+                            side: pos.side,
+                            entryPrice: pos.entryPrice,
+                            slOrderId: Number(slOrder.id),
+                            slLimitPrice: slOrder.limit_price ? parseFloat(slOrder.limit_price) : null,
+                            oldSl,
+                            currentSl: oldSl,
+                            currentLockR,
+                            oneR,
+                            tpPrice: tpPrice || null
+                        });
+                        newMap.set(sym, list);
+                    }
+                })
+            );
 
             this.trackedPositions = newMap;
-            // Check immediately against latest known prices
             for (const [sym] of newMap.entries()) {
                 const lp = this.livePrices.get(sym);
                 if (lp) {
@@ -640,7 +655,8 @@ class StrategyScanner {
         const halfShieldEnabled = config.risk?.half_risk_shield === true;
 
         for (const item of list) {
-            if (this.breakevenLocks.has(item.slOrderId)) continue;
+            const lockKey = item.lockKey || String(item.slOrderId);
+            if (this.breakevenLocks.has(lockKey)) continue;
 
             const isBuy = item.side === 'BUY';
             const liveR = isBuy
@@ -683,9 +699,9 @@ class StrategyScanner {
                 continue;
             }
 
-            this.breakevenLocks.add(item.slOrderId);
+            this.breakevenLocks.add(lockKey);
             try {
-                const res = await editDeltaStopLossOrder(config, {
+                const res = await editDeltaStopLossOrder(item.accountConfig || config, {
                     orderId: item.slOrderId,
                     productId: item.productId,
                     stopPrice: newSl,
@@ -696,24 +712,26 @@ class StrategyScanner {
                     const prevSl = item.currentSl;
                     item.currentSl = newSl;
                     item.currentLockR = targetStep.lockR;
-                    this.logMessage(`🛡️ [SL TRAIL LOCK - ${sym}] ${targetStep.label} (Live $${livePrice})! Moved SL #${item.slOrderId} from $${prevSl} -> $${newSl}.`);
-                    sendWhatsAppBreakevenAlert({
-                        symbol: sym,
-                        side: item.side,
-                        orderId: item.slOrderId,
-                        entryPrice: item.entryPrice,
-                        oldSl: prevSl,
-                        newSl,
-                        tp: item.tpPrice,
-                        lockTag: targetStep.tag,
-                        lockLabel: targetStep.label,
-                        lockR: targetStep.lockR
-                    }).catch(() => {});
+                    this.logMessage(`🛡️ [SL TRAIL LOCK - ${item.role || 'ADMIN'} - ${sym}] ${targetStep.label} (Live $${livePrice})! Moved SL #${item.slOrderId} from $${prevSl} -> $${newSl}.`);
+                    if (!item.role || item.role === 'ADMIN') {
+                        sendWhatsAppBreakevenAlert({
+                            symbol: sym,
+                            side: item.side,
+                            orderId: item.slOrderId,
+                            entryPrice: item.entryPrice,
+                            oldSl: prevSl,
+                            newSl,
+                            tp: item.tpPrice,
+                            lockTag: targetStep.tag,
+                            lockLabel: targetStep.label,
+                            lockR: targetStep.lockR
+                        }).catch(() => {});
+                    }
                 } else {
-                    this.logMessage(`⚠️ [SL TRAIL EDIT SKIPPED - ${sym}] Delta SL edit failed: ${res.error}`);
+                    this.logMessage(`⚠️ [SL TRAIL EDIT SKIPPED - ${item.role || 'ADMIN'} - ${sym}] Delta SL edit failed: ${res.error}`);
                 }
             } finally {
-                this.breakevenLocks.delete(item.slOrderId);
+                this.breakevenLocks.delete(lockKey);
             }
         }
     }
@@ -789,10 +807,13 @@ class StrategyScanner {
             rejectReason: entry.rejectReason || null,
             triggerSource: entry.triggerSource || 'WS_REALTIME_TICK'
         };
-        this.executionAuditLogs.unshift(normalized);
-        if (this.executionAuditLogs.length > 50) this.executionAuditLogs.pop();
+        if (!entry.skipGlobalMemory) {
+            this.executionAuditLogs.unshift(normalized);
+            if (this.executionAuditLogs.length > 50) this.executionAuditLogs.pop();
+        }
 
         recordExecutionAuditToDb({
+            userId: entry.userId || null,
             symbol: normalized.symbol,
             side: normalized.side,
             tradeCategory: normalized.tradeCategory,
@@ -1007,184 +1028,234 @@ class StrategyScanner {
                 return;
             }
 
-            const config = loadConfig();
-            const customRiskPct = Number(config.risk?.capital_risk_percent || 5.0);
-            const maxLevCap = Number(config.risk?.max_leverage_cap || 50);
+            const globalConf = loadConfig();
+            const activeAccounts = await loadActiveTradingAccountsFromDb().catch(() => []);
+            const targetAccounts =
+                activeAccounts.length > 0
+                    ? activeAccounts
+                    : [
+                          {
+                              userId: null,
+                              role: 'ADMIN',
+                              api_key: globalConf.delta.api_key,
+                              api_secret: globalConf.delta.api_secret,
+                              environment: globalConf.delta.environment || 'live_india',
+                              max_leverage: Number(globalConf.risk?.max_leverage_cap || 50),
+                              capital_risk_percent: Number(globalConf.risk?.capital_risk_percent || 5.0)
+                          }
+                      ];
 
-            this.logMessage(`🔥 [${triggerSource} - ${sym}] Signal triggered (${zone.type} @ $${zone.entryLimit}, Live: $${triggerPrice})! Verifying account & executing...`);
-
-            const balRes = await fetchDeltaBalance(config);
-            const deltaBalErr = balRes.success
-                ? null
-                : (balRes.response?.error?.code || balRes.reason || balRes.error || 'DELTA_API_AUTH_FAILED');
-
-            this.lastBalanceCheck = {
-                checkedAt: new Date().toISOString(),
-                success: Boolean(balRes.success),
-                availableUsd: balRes.success ? Number(balRes.available_balance || 0) : null,
-                error: deltaBalErr,
-                keyPrefix: config.delta.api_key ? `${config.delta.api_key.slice(0, 6)}...` : 'MISSING',
-                autoExecute: Boolean(config.delta.auto_execute)
-            };
+            this.logMessage(
+                `🔥 [${triggerSource} - ${sym}] Signal triggered (${zone.type} @ $${zone.entryLimit}, Live: $${triggerPrice})! Executing across ${targetAccounts.length} active account(s)...`
+            );
 
             const execAlertKey = `${zoneKey}_EXECUTED`;
             const lastExec = this.alertedZones.get(execAlertKey);
             const canAlert = !lastExec || (nowMs - lastExec) > (12 * 60 * 60 * 1000);
-
-            // 1. Fail loudly if Delta API key or wallet balance check failed (NEVER fake $0.60 balance!)
-            if (!balRes.success) {
-                const rejectReason = `API_KEY_ERROR: ${deltaBalErr} (Sync valid Delta API key in Web Vault)`;
-                this.logMessage(`❌ [REJECTED - ${sym}] ${rejectReason}`);
-                this.recordExecutionAudit({
-                    symbol: sym,
-                    side: zone.side,
-                    tradeCategory: zone.tradeCategory,
-                    entryPrice: triggerPrice,
-                    stopLoss: zone.sl,
-                    takeProfit: zone.tp,
-                    size: 1,
-                    leverage: 10,
-                    status: 'REJECTED',
-                    rejectReason,
-                    triggerSource
-                });
-                this.latestStatus.lastSignal = {
-                    time: new Date().toISOString(),
-                    symbol: sym,
-                    zone,
-                    result: { verdict: 'REJECTED', reject_reason: rejectReason }
-                };
-                if (canAlert) {
-                    this.alertedZones.set(execAlertKey, nowMs);
-                    await sendWhatsAppTradeAlert({
-                        symbol: sym,
-                        side: zone.side,
-                        direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
-                        tradeCategory: zone.tradeCategory,
-                        expectedDuration: zone.expectedDuration,
-                        entry_price: triggerPrice,
-                        stop_loss: zone.sl,
-                        take_profit: zone.tp,
-                        rrr: '1:3',
-                        capital_risk_percent: `${customRiskPct.toFixed(1)}%`,
-                        order_type: `Market (${triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
-                        is_rejected: true,
-                        status: 'REJECTED',
-                        reject_reason: rejectReason,
-                        entry_time: new Date().toISOString()
-                    }).catch(() => {});
-                }
-                return;
-            }
-
-            // 2. Check REAL balance vs required margin
-            const balance = balRes.available_balance;
-            const multiplier = getContractMultiplier(sym);
-            const notional = triggerPrice * multiplier;
-            const rawLeverage = calculateAdaptiveLeverage(notional, balance, 10, sym);
-            const effectiveLeverage = Math.min(rawLeverage, maxLevCap > 0 ? maxLevCap : 100);
-            const reqMargin = notional / effectiveLeverage;
-            const isMarginIssue = reqMargin > balance;
-
-            if (isMarginIssue) {
-                const rejectReason = `INSUFFICIENT_MARGIN: Required $${reqMargin.toFixed(2)} at ${effectiveLeverage}x > Available $${balance.toFixed(2)}`;
-                this.logMessage(`⚠️ [MARGIN BLOCKED - ${sym}] ${rejectReason}`);
-                this.recordExecutionAudit({
-                    symbol: sym,
-                    side: zone.side,
-                    tradeCategory: zone.tradeCategory,
-                    entryPrice: triggerPrice,
-                    stopLoss: zone.sl,
-                    takeProfit: zone.tp,
-                    size: 1,
-                    leverage: effectiveLeverage,
-                    status: 'REJECTED',
-                    rejectReason,
-                    triggerSource
-                });
-                this.latestStatus.lastSignal = {
-                    time: new Date().toISOString(),
-                    symbol: sym,
-                    zone,
-                    result: { verdict: 'REJECTED', reject_reason: rejectReason }
-                };
-                if (canAlert) {
-                    this.alertedZones.set(execAlertKey, nowMs);
-                    await sendWhatsAppTradeAlert({
-                        symbol: sym,
-                        side: zone.side,
-                        direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
-                        tradeCategory: zone.tradeCategory,
-                        expectedDuration: zone.expectedDuration,
-                        entry_price: triggerPrice,
-                        stop_loss: zone.sl,
-                        take_profit: zone.tp,
-                        rrr: '1:3',
-                        capital_risk_percent: `${customRiskPct.toFixed(1)}%`,
-                        is_margin_warning: true,
-                        required_margin: reqMargin,
-                        available_balance: balance,
-                        order_type: `Market (${effectiveLeverage}x • ${triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
-                        order_id: 'BLOCKED_MARGIN',
-                        entry_time: new Date().toISOString()
-                    }).catch(() => {});
-                }
-                return;
-            }
-
-            // 3. Execute FIRST, then alert based on REAL Delta Exchange outcome!
-            const execResult = await this.executeStrategySignal(zone, triggerPrice, sym, effectiveLeverage, balance);
-            const isExecuted = Boolean(execResult && execResult.verdict === 'EXECUTED');
-            const finalOrderId = execResult?.order_id ? String(execResult.order_id) : null;
-            const rejectReason = isExecuted ? null : (execResult?.reject_reason || execResult?.verdict || 'EXECUTION_FAILED');
-            const actualSize = execResult?.steps?.margin_and_sizing_check?.lot_size || 1;
-            const actualLev = parseInt(String(execResult?.steps?.margin_and_sizing_check?.leverage || effectiveLeverage), 10) || effectiveLeverage;
-
-            const finalTp = Number(execResult?.steps?.signal_and_risk_filter?.trade_details?.take_profit || zone.tp);
             const rrrText = zone.rrrLabel || (isGoldOrSilverAsset(sym) ? '1:2.5' : '1:2.8');
 
-            this.recordExecutionAudit({
-                symbol: sym,
-                side: zone.side,
-                tradeCategory: zone.tradeCategory,
-                entryPrice: triggerPrice,
-                stopLoss: zone.sl,
-                takeProfit: finalTp,
-                size: actualSize,
-                leverage: actualLev,
-                orderId: finalOrderId,
-                status: isExecuted ? 'EXECUTED' : 'REJECTED',
-                rejectReason,
-                triggerSource
-            });
+            await Promise.all(
+                targetAccounts.map(async (acct) => {
+                    const isMasterAdmin = acct.role === 'ADMIN';
+                    const acctLabel = isMasterAdmin ? 'ADMIN' : `TRADER(${acct.email || acct.userId || '2'})`;
+                    const customRiskPct = Number(acct.capital_risk_percent || globalConf.risk?.capital_risk_percent || 5.0);
+                    const maxLevCap = Number(acct.max_leverage || globalConf.risk?.max_leverage_cap || 50);
+                    const acctConfig = {
+                        ...globalConf,
+                        delta: {
+                            ...globalConf.delta,
+                            api_key: acct.api_key,
+                            api_secret: acct.api_secret,
+                            environment: acct.environment || 'live_india',
+                            auto_execute: true
+                        },
+                        risk: {
+                            ...globalConf.risk,
+                            capital_risk_percent: customRiskPct,
+                            max_leverage_cap: maxLevCap
+                        }
+                    };
 
-            if (canAlert) {
-                this.alertedZones.set(execAlertKey, nowMs);
-                try {
-                    await sendWhatsAppTradeAlert({
+                    const balRes = await fetchDeltaBalance(acctConfig);
+                    const deltaBalErr = balRes.success
+                        ? null
+                        : (balRes.response?.error?.code || balRes.reason || balRes.error || 'DELTA_API_AUTH_FAILED');
+
+                    if (isMasterAdmin) {
+                        this.lastBalanceCheck = {
+                            checkedAt: new Date().toISOString(),
+                            success: Boolean(balRes.success),
+                            availableUsd: balRes.success ? Number(balRes.available_balance || 0) : null,
+                            error: deltaBalErr,
+                            keyPrefix: acct.api_key ? `${acct.api_key.slice(0, 6)}...` : 'MISSING',
+                            autoExecute: Boolean(globalConf.delta.auto_execute)
+                        };
+                    }
+
+                    // 1. Fail loudly if Delta API key or wallet balance check failed
+                    if (!balRes.success) {
+                        const rejectReason = `API_KEY_ERROR: ${deltaBalErr} (Sync valid Delta API key in Web Vault)`;
+                        this.logMessage(`❌ [REJECTED - ${acctLabel} - ${sym}] ${rejectReason}`);
+                        this.recordExecutionAudit({
+                            userId: acct.userId,
+                            skipGlobalMemory: !isMasterAdmin,
+                            symbol: sym,
+                            side: zone.side,
+                            tradeCategory: zone.tradeCategory,
+                            entryPrice: triggerPrice,
+                            stopLoss: zone.sl,
+                            takeProfit: zone.tp,
+                            size: 1,
+                            leverage: 10,
+                            status: 'REJECTED',
+                            rejectReason,
+                            triggerSource
+                        });
+                        if (isMasterAdmin) {
+                            this.latestStatus.lastSignal = {
+                                time: new Date().toISOString(),
+                                symbol: sym,
+                                zone,
+                                result: { verdict: 'REJECTED', reject_reason: rejectReason }
+                            };
+                            if (canAlert) {
+                                this.alertedZones.set(execAlertKey, nowMs);
+                                await sendWhatsAppTradeAlert({
+                                    symbol: sym,
+                                    side: zone.side,
+                                    direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
+                                    tradeCategory: zone.tradeCategory,
+                                    expectedDuration: zone.expectedDuration,
+                                    entry_price: triggerPrice,
+                                    stop_loss: zone.sl,
+                                    take_profit: zone.tp,
+                                    rrr: rrrText,
+                                    capital_risk_percent: `${customRiskPct.toFixed(1)}%`,
+                                    order_type: `Market (${triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
+                                    is_rejected: true,
+                                    status: 'REJECTED',
+                                    reject_reason: rejectReason,
+                                    entry_time: new Date().toISOString()
+                                }).catch(() => {});
+                            }
+                        }
+                        return;
+                    }
+
+                    // 2. Check REAL balance vs required margin
+                    const balance = balRes.available_balance;
+                    const multiplier = getContractMultiplier(sym);
+                    const notional = triggerPrice * multiplier;
+                    const rawLeverage = calculateAdaptiveLeverage(notional, balance, 10, sym);
+                    const effectiveLeverage = Math.min(rawLeverage, maxLevCap > 0 ? maxLevCap : 100);
+                    const reqMargin = notional / effectiveLeverage;
+                    const isMarginIssue = reqMargin > balance;
+
+                    if (isMarginIssue) {
+                        const rejectReason = `INSUFFICIENT_MARGIN: Required $${reqMargin.toFixed(2)} at ${effectiveLeverage}x > Available $${balance.toFixed(2)}`;
+                        this.logMessage(`⚠️ [MARGIN BLOCKED - ${acctLabel} - ${sym}] ${rejectReason}`);
+                        this.recordExecutionAudit({
+                            userId: acct.userId,
+                            skipGlobalMemory: !isMasterAdmin,
+                            symbol: sym,
+                            side: zone.side,
+                            tradeCategory: zone.tradeCategory,
+                            entryPrice: triggerPrice,
+                            stopLoss: zone.sl,
+                            takeProfit: zone.tp,
+                            size: 1,
+                            leverage: effectiveLeverage,
+                            status: 'REJECTED',
+                            rejectReason,
+                            triggerSource
+                        });
+                        if (isMasterAdmin) {
+                            this.latestStatus.lastSignal = {
+                                time: new Date().toISOString(),
+                                symbol: sym,
+                                zone,
+                                result: { verdict: 'REJECTED', reject_reason: rejectReason }
+                            };
+                            if (canAlert) {
+                                this.alertedZones.set(execAlertKey, nowMs);
+                                await sendWhatsAppTradeAlert({
+                                    symbol: sym,
+                                    side: zone.side,
+                                    direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
+                                    tradeCategory: zone.tradeCategory,
+                                    expectedDuration: zone.expectedDuration,
+                                    entry_price: triggerPrice,
+                                    stop_loss: zone.sl,
+                                    take_profit: zone.tp,
+                                    rrr: rrrText,
+                                    capital_risk_percent: `${customRiskPct.toFixed(1)}%`,
+                                    is_margin_warning: true,
+                                    required_margin: reqMargin,
+                                    available_balance: balance,
+                                    order_type: `Market (${effectiveLeverage}x • ${triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
+                                    order_id: 'BLOCKED_MARGIN',
+                                    entry_time: new Date().toISOString()
+                                }).catch(() => {});
+                            }
+                        }
+                        return;
+                    }
+
+                    // 3. Execute on THIS account's Delta India wallet & record strictly to this user's DB logs
+                    const execResult = await this.executeStrategySignal(zone, triggerPrice, sym, effectiveLeverage, balance, acct);
+                    const isExecuted = Boolean(execResult && execResult.verdict === 'EXECUTED');
+                    const finalOrderId = execResult?.order_id ? String(execResult.order_id) : null;
+                    const rejectReason = isExecuted ? null : (execResult?.reject_reason || execResult?.verdict || 'EXECUTION_FAILED');
+                    const actualSize = execResult?.steps?.margin_and_sizing_check?.lot_size || 1;
+                    const actualLev = parseInt(String(execResult?.steps?.margin_and_sizing_check?.leverage || effectiveLeverage), 10) || effectiveLeverage;
+                    const finalTp = Number(execResult?.steps?.signal_and_risk_filter?.trade_details?.take_profit || zone.tp);
+
+                    this.recordExecutionAudit({
+                        userId: acct.userId,
+                        skipGlobalMemory: !isMasterAdmin,
                         symbol: sym,
                         side: zone.side,
-                        direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
                         tradeCategory: zone.tradeCategory,
-                        expectedDuration: zone.expectedDuration,
-                        trade_category: zone.tradeCategory,
-                        expected_duration: zone.expectedDuration,
-                        entry_price: triggerPrice,
-                        stop_loss: zone.sl,
-                        take_profit: finalTp,
-                        rrr: rrrText,
-                        capital_risk_percent: `${customRiskPct.toFixed(1)}%`,
-                        is_rejected: !isExecuted,
+                        entryPrice: triggerPrice,
+                        stopLoss: zone.sl,
+                        takeProfit: finalTp,
+                        size: actualSize,
+                        leverage: actualLev,
+                        orderId: finalOrderId,
                         status: isExecuted ? 'EXECUTED' : 'REJECTED',
-                        reject_reason: rejectReason,
-                        order_type: `Market (${actualLev}x • ${triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
-                        order_id: finalOrderId || 'REJECTED',
-                        entry_time: new Date().toISOString()
+                        rejectReason,
+                        triggerSource
                     });
-                } catch (waErr) {
-                    console.error(`[Scanner - ${sym}] Stage 3 Trigger Alert Error:`, waErr.message);
-                }
-            }
+
+                    if (isMasterAdmin && canAlert) {
+                        this.alertedZones.set(execAlertKey, nowMs);
+                        try {
+                            await sendWhatsAppTradeAlert({
+                                symbol: sym,
+                                side: zone.side,
+                                direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
+                                tradeCategory: zone.tradeCategory,
+                                expectedDuration: zone.expectedDuration,
+                                trade_category: zone.tradeCategory,
+                                expected_duration: zone.expectedDuration,
+                                entry_price: triggerPrice,
+                                stop_loss: zone.sl,
+                                take_profit: finalTp,
+                                rrr: rrrText,
+                                capital_risk_percent: `${customRiskPct.toFixed(1)}%`,
+                                is_rejected: !isExecuted,
+                                status: isExecuted ? 'EXECUTED' : 'REJECTED',
+                                reject_reason: rejectReason,
+                                order_type: `Market (${actualLev}x • ${triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
+                                order_id: finalOrderId || 'REJECTED',
+                                entry_time: new Date().toISOString()
+                            });
+                        } catch (waErr) {
+                            console.error(`[Scanner - ${sym}] Stage 3 Trigger Alert Error:`, waErr.message);
+                        }
+                    }
+                })
+            );
         } finally {
             this.executingSymbols.delete(sym);
             if (this.executedZones.size > 150) {
@@ -1411,11 +1482,20 @@ class StrategyScanner {
     /**
      * Dispatch trade signal to delta_bridge execution pipeline
      */
-    async executeStrategySignal(zone, entryPrice, targetSymbol = this.symbol, customLeverage = 10, knownBalance = null) {
+    async executeStrategySignal(zone, entryPrice, targetSymbol = this.symbol, customLeverage = 10, knownBalance = null, accountOverride = null) {
         const sym = (targetSymbol || this.symbol).toUpperCase();
         let balance = knownBalance;
         if (balance === null || balance === undefined) {
-            const config = loadConfig();
+            const config = accountOverride
+                ? {
+                      ...loadConfig(),
+                      delta: {
+                          api_key: accountOverride.api_key,
+                          api_secret: accountOverride.api_secret,
+                          environment: accountOverride.environment || 'live_india'
+                      }
+                  }
+                : loadConfig();
             const balRes = await fetchDeltaBalance(config);
             balance = balRes.success ? balRes.available_balance : 0;
         }
@@ -1438,18 +1518,21 @@ class StrategyScanner {
             skip_whatsapp: true
         };
 
-        this.logMessage(`[DISPATCHING TO DELTA INDIA] ${zone.side} ${sym} @ $${entryPrice} (${customLeverage}x Leverage | SL: $${zone.sl} | TP: $${zone.tp})`);
-        const result = await handleTradeSignal(payload);
-        this.logMessage(`[EXECUTION RESULT - ${sym}]: Verdict=${result.verdict} | OrderId=${result.order_id || 'NONE'} | RejectReason=${result.reject_reason || 'NONE'}`);
+        const acctTag = accountOverride?.role === 'TRADER' ? 'TRADER #2' : 'ADMIN';
+        this.logMessage(`[DISPATCHING TO DELTA INDIA - ${acctTag}] ${zone.side} ${sym} @ $${entryPrice} (${customLeverage}x Leverage | SL: $${zone.sl} | TP: $${zone.tp})`);
+        const result = await handleTradeSignal(payload, accountOverride);
+        this.logMessage(`[EXECUTION RESULT - ${acctTag} - ${sym}]: Verdict=${result.verdict} | OrderId=${result.order_id || 'NONE'} | RejectReason=${result.reject_reason || 'NONE'}`);
         if (result && (result.verdict === 'EXECUTED' || result.verdict === 'APPROVED')) {
             await this.refreshOpenPositionsForBreakeven().catch(() => {});
         }
-        this.latestStatus.lastSignal = {
-            time: new Date().toISOString(),
-            symbol: sym,
-            zone: zone,
-            result: result
-        };
+        if (!accountOverride || accountOverride.role === 'ADMIN') {
+            this.latestStatus.lastSignal = {
+                time: new Date().toISOString(),
+                symbol: sym,
+                zone: zone,
+                result: result
+            };
+        }
         return result;
     }
 
