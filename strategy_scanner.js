@@ -73,6 +73,8 @@ class StrategyScanner {
         this.alertedZones = new Map(); // key -> timestamp (strictly prevents multiple duplicate alerts)
         this.executedZones = new Map(); // key -> timestamp (prevents double order firing across WS ticks)
         this.armedZoneTaps = new Map(); // symbol -> tapped 15M zone waiting for 5M candle close confirmation
+        this.last5mSweepEvaluated = new Map(); // symbol -> closed 5M candle time already checked for Shark Sweep
+        this.lastComboTradeAt = new Map(); // symbol -> timestamp of last COMBO execution (cooldown guard)
         this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
         this.m5CheckTimer = null;
         this.trackedPositions = new Map(); // symbol -> array of active open positions for +1R breakeven lock
@@ -268,14 +270,21 @@ class StrategyScanner {
         const isBullishTrend = trend === 'BULLISH';
         const isBearishTrend = trend === 'BEARISH';
 
-        // 2. Identify Fresh Institutional Supply & Demand Zones (OPT9 5M Close Confirmation + Sweep-Protected SL + 0.60% Floor)
+        // 2. Identify Fresh Institutional Supply & Demand Zones (COMBO Shark Sweep + 5M Close C5: 0.50xATR / 0.65% Floor)
         const isMetal = isGoldOrSilverAsset(targetSymbol);
-        const atrBufferMult = isMetal ? 0.50 : 0.45;
+        const atrBufferMult = 0.50;
         const targetRrr = isMetal ? 2.2 : 2.5;
         const rrrLabel = isMetal ? '1:2.2' : '1:2.5';
-        const MIN_SL_PCT = 0.006; // 0.60% minimum SL floor to stop liquidity-hunt wicks
+        const MIN_SL_PCT = 0.0065; // 0.65% minimum SL floor to stop liquidity-hunt wicks
         const detectedZones = [];
         const maxRiskPct = resolution === '240' ? 5.0 : (resolution === '60' ? 2.5 : 1.95);
+
+        let swingHigh15 = -Infinity;
+        let swingLow15 = Infinity;
+        for (let s = Math.max(0, closedIdx - 24); s <= Math.max(0, closedIdx - 2); s++) {
+            if (candles[s].high > swingHigh15) swingHigh15 = candles[s].high;
+            if (candles[s].low < swingLow15) swingLow15 = candles[s].low;
+        }
         const maxAgeBars = resolution === '15' ? 250 : 120;
         const zoneStartIdx = Math.max(3, closedIdx - maxAgeBars);
 
@@ -469,6 +478,8 @@ class StrategyScanner {
             ema4h: parseFloat(currentEMA.toFixed(4)),
             ema200: parseFloat(currentEMA200.toFixed(4)),
             atr14: parseFloat(currentATR.toFixed(4)),
+            swingHigh15: Number.isFinite(swingHigh15) ? parseFloat(swingHigh15.toFixed(4)) : null,
+            swingLow15: Number.isFinite(swingLow15) ? parseFloat(swingLow15.toFixed(4)) : null,
             setupBuilt: targetZone !== null,
             setupStatus: setupStatus,
             setupStatusLabel: setupStatusLabel,
@@ -854,6 +865,7 @@ class StrategyScanner {
                 this.logMessage(`[SCANNER ERROR - ${sym}]: ${err.message}`);
             }
         }
+        await this.checkSharkLiquiditySweeps().catch(() => {});
         await this.checkArmed5mConfirmations().catch(() => {});
     }
 
@@ -979,12 +991,19 @@ class StrategyScanner {
                 }
 
                 // Confirmed by closed 5M directional candle! Compute sweep-protected anti-hunt SL & TP
+                const lastComboAt = this.lastComboTradeAt.get(sym) || 0;
+                if ((nowMs - lastComboAt) < (30 * 60 * 1000)) {
+                    this.armedZoneTaps.delete(sym);
+                    this.logMessage(`⏭️ [5M COOLDOWN - ${sym}] Skipped Zone C5 close (within 30m of previous Shark/Zone trade).`);
+                    continue;
+                }
+
                 const fillEntry = parseFloat(Number(closed5m.close).toFixed(4));
                 const isMetal = isGoldOrSilverAsset(sym);
                 const targetRrr = isMetal ? 2.2 : 2.5;
                 const rrrLabel = isMetal ? '1:2.2' : '1:2.5';
-                const minSlFloor = 0.006; // 0.60% minimum anti-hunt floor
-                const sweepAtrMult = 0.45;
+                const minSlFloor = 0.0065; // 0.65% minimum anti-hunt floor
+                const sweepAtrMult = 0.50;
 
                 const finalSl = confirmedBuy
                     ? Math.min(armed.zone.sl, armed.tapLow - (atr14 * sweepAtrMult), fillEntry * (1 - minSlFloor))
@@ -1016,6 +1035,7 @@ class StrategyScanner {
                 };
 
                 this.armedZoneTaps.delete(sym);
+                this.lastComboTradeAt.set(sym, nowMs);
 
                 // Keep UI status synchronized
                 const st = this.symbolStatuses.get(sym);
@@ -1032,6 +1052,136 @@ class StrategyScanner {
                 await this.processReadySignal(sym, confirmedZone, fillEntry, 'M5_CONFIRMED_CLOSE');
             } catch (err) {
                 console.warn(`[5M Confirmation - ${sym}]`, err.message);
+            }
+        }
+    }
+
+    /**
+     * Leg A (COMBO): Shark Liquidity Sweep Detector (2h 5M + 6h 15M swing sweep + 5M snap-back close)
+     */
+    async checkSharkLiquiditySweeps() {
+        if (!this.isRunning) return;
+        const nowMs = Date.now();
+        const expectedClosed5mStart = (Math.floor(nowMs / 300000) - 1) * 300000;
+
+        for (const sym of this.symbols) {
+            if (this.executingSymbols.has(sym)) continue;
+            const st = this.symbolStatuses.get(sym);
+            const scalp = st?.scalp15m;
+            if (!scalp || (scalp.trend !== 'BULLISH' && scalp.trend !== 'BEARISH')) continue;
+
+            const lastSweepEval = this.last5mSweepEvaluated.get(sym) || 0;
+            if (lastSweepEval >= expectedClosed5mStart) continue;
+
+            const lastComboAt = this.lastComboTradeAt.get(sym) || 0;
+            if ((nowMs - lastComboAt) < (60 * 60 * 1000)) {
+                this.last5mSweepEvaluated.set(sym, expectedClosed5mStart);
+                continue;
+            }
+
+            try {
+                const candles5m = await this.fetchDeltaCandles(sym, '5', 2);
+                if (!Array.isArray(candles5m) || candles5m.length < 28) continue;
+
+                const closedIdx = candles5m.length - 2;
+                const bar5 = candles5m[closedIdx];
+                if (!bar5) continue;
+                if (bar5.time <= lastSweepEval) continue;
+                this.last5mSweepEvaluated.set(sym, bar5.time);
+
+                // Compute local 2-hour 5M swing highs/lows [closedIdx-24 .. closedIdx-3]
+                let localHi = -Infinity;
+                let localLo = Infinity;
+                for (let k = Math.max(0, closedIdx - 24); k <= closedIdx - 3; k++) {
+                    if (candles5m[k].high > localHi) localHi = candles5m[k].high;
+                    if (candles5m[k].low < localLo) localLo = candles5m[k].low;
+                }
+
+                const keySwHigh = Math.max(localHi, scalp.swingHigh15 || -Infinity);
+                const keySwLow = Math.min(localLo, scalp.swingLow15 || Infinity);
+                if (!Number.isFinite(keySwHigh) || !Number.isFinite(keySwLow)) continue;
+
+                const atr14 = Number(scalp.atr14) || Math.abs(keySwHigh - keySwLow) * 0.25;
+                if (!atr14 || atr14 <= 0) continue;
+
+                const rng5 = Math.max(bar5.high - bar5.low, 1e-9);
+                const body5 = Math.abs(bar5.close - bar5.open);
+                const upperWickPct = (bar5.high - Math.max(bar5.open, bar5.close)) / rng5;
+                const lowerWickPct = (Math.min(bar5.open, bar5.close) - bar5.low) / rng5;
+                const isBull5 = bar5.close > bar5.open;
+                const isBear5 = bar5.close < bar5.open;
+
+                const bullSweep = scalp.trend === 'BULLISH' &&
+                    bar5.low < keySwLow &&
+                    bar5.close > keySwLow &&
+                    (isBull5 || lowerWickPct >= 0.42) &&
+                    body5 <= atr14 * 1.4;
+
+                const bearSweep = scalp.trend === 'BEARISH' &&
+                    bar5.high > keySwHigh &&
+                    bar5.close < keySwHigh &&
+                    (isBear5 || upperWickPct >= 0.42) &&
+                    body5 <= atr14 * 1.4;
+
+                if (!bullSweep && !bearSweep) continue;
+
+                const fillEntry = parseFloat(Number(bar5.close).toFixed(4));
+                const isMetal = isGoldOrSilverAsset(sym);
+                const targetRrr = isMetal ? 2.2 : 2.5;
+                const rrrLabel = isMetal ? '1:2.2' : '1:2.5';
+                const minFloor = 0.0065; // 0.65% minimum SL floor
+                const sweepBufferAtr = 0.50;
+
+                const finalSl = bullSweep
+                    ? Math.min(bar5.low - (atr14 * sweepBufferAtr), fillEntry * (1 - minFloor))
+                    : Math.max(bar5.high + (atr14 * sweepBufferAtr), fillEntry * (1 + minFloor));
+
+                const riskDist = Math.abs(fillEntry - finalSl);
+                const riskPct = (riskDist / fillEntry) * 100;
+                if (riskDist <= 0 || riskPct > 1.95) continue;
+
+                const finalTp = bullSweep
+                    ? fillEntry + (riskDist * targetRrr)
+                    : fillEntry - (riskDist * targetRrr);
+                const tradeClass = this.classifyTrade(riskPct, '15');
+
+                const sharkZone = {
+                    type: bullSweep ? 'DEMAND' : 'SUPPLY',
+                    side: bullSweep ? 'BUY' : 'SELL',
+                    top: parseFloat(Math.max(bar5.high, keySwHigh).toFixed(4)),
+                    bottom: parseFloat(Math.min(bar5.low, keySwLow).toFixed(4)),
+                    entryLimit: fillEntry,
+                    sl: parseFloat(finalSl.toFixed(4)),
+                    tp: parseFloat(finalTp.toFixed(4)),
+                    rrrNum: targetRrr,
+                    rrrLabel,
+                    rrr: `${rrrLabel} (+1.15R BE)`,
+                    riskDist: parseFloat(riskDist.toFixed(4)),
+                    rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
+                    riskPct: parseFloat(riskPct.toFixed(2)),
+                    tradeCategory: tradeClass.category,
+                    expectedDuration: tradeClass.duration,
+                    timeframe: '15M',
+                    time: bar5.time,
+                    createdIdx: closedIdx
+                };
+
+                this.armedZoneTaps.delete(sym);
+                this.lastComboTradeAt.set(sym, nowMs);
+
+                if (st?.scalp15m) {
+                    st.scalp15m.setupStatus = 'READY_FOR_EXECUTION';
+                    st.scalp15m.setupStatusLabel = '🦈 SHARK SWEEP: LIQUIDITY GRAB CONFIRMED';
+                    st.scalp15m.targetZone = sharkZone;
+                }
+
+                this.logMessage(
+                    `🦈 [SHARK LIQUIDITY SWEEP - ${sym}] Swept ${bullSweep ? `Low $${keySwLow} -> Low $${bar5.low}` : `High $${keySwHigh} -> High $${bar5.high}`} & snapped back to $${fillEntry} | Anti-Hunt SL: $${sharkZone.sl} (${sharkZone.riskPct}%) | TP: $${sharkZone.tp} (${rrrLabel})`
+                );
+
+                await this.processReadySignal(sym, sharkZone, fillEntry, 'SHARK_SWEEP_5M');
+            } catch (err) {
+                console.warn(`[Shark Sweep - ${sym}]`, err.message);
             }
         }
     }
@@ -1441,7 +1591,7 @@ class StrategyScanner {
                                 is_rejected: !isExecuted,
                                 status: isExecuted ? 'EXECUTED' : 'REJECTED',
                                 reject_reason: rejectReason,
-                                order_type: `Market (${actualLev}x • ${triggerSource === 'M5_CONFIRMED_CLOSE' ? '5M Confirmed Close' : triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
+                                order_type: `Market (${actualLev}x • ${triggerSource === 'SHARK_SWEEP_5M' ? 'Shark Sweep 5M' : triggerSource === 'M5_CONFIRMED_CLOSE' ? '5M Confirmed Close' : triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
                                 order_id: finalOrderId || 'REJECTED',
                                 entry_time: new Date().toISOString()
                             });
@@ -1854,7 +2004,9 @@ class StrategyScanner {
         this.scanOnce();
         this.timer = setInterval(() => this.scanOnce(), this.intervalMs);
         this.m5CheckTimer = setInterval(() => {
+            if (!this.isRunning) return;
             if (this.armedZoneTaps.size > 0) this.checkArmed5mConfirmations().catch(() => {});
+            this.checkSharkLiquiditySweeps().catch(() => {});
         }, 15000);
         this.forexTimer = setInterval(() => this.pollForexQuotes().catch(() => {}), 20000);
         this.startWebSocket();
