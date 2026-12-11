@@ -72,7 +72,9 @@ class StrategyScanner {
         this.lastBarTimes = new Map();
         this.alertedZones = new Map(); // key -> timestamp (strictly prevents multiple duplicate alerts)
         this.executedZones = new Map(); // key -> timestamp (prevents double order firing across WS ticks)
+        this.armedZoneTaps = new Map(); // symbol -> tapped 15M zone waiting for 5M candle close confirmation
         this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
+        this.m5CheckTimer = null;
         this.trackedPositions = new Map(); // symbol -> array of active open positions for +1R breakeven lock
         this.breakevenLocks = new Set(); // orderId lock while modifying SL to breakeven
         this.livePrices = new Map(); // symbol -> latest real-time WebSocket / COMEX price
@@ -132,7 +134,7 @@ class StrategyScanner {
                 ? 'PAXGUSD'
                 : (symUpper === 'SILVER' || symUpper === 'SLV' ? 'SLVONUSD' : symUpper);
             const now = Math.floor(Date.now() / 1000);
-            const days = lookbackDays || (resolution === '240' ? 30 : (resolution === '60' ? 14 : 4));
+            const days = lookbackDays || (resolution === '240' ? 30 : (resolution === '60' ? 14 : (resolution === '5' ? 2 : 4)));
             const from = now - (days * 86400);
             const url = `https://api.india.delta.exchange/v2/chart/history?symbol=${deltaSymbol}&resolution=${resolution}&from=${from}&to=${now}`;
 
@@ -266,14 +268,14 @@ class StrategyScanner {
         const isBullishTrend = trend === 'BULLISH';
         const isBearishTrend = trend === 'BEARISH';
 
-        // 2. Identify Fresh Institutional Supply & Demand Zones (OPT9 Swing SL + 0.40% Floor + Anti-Hunt)
+        // 2. Identify Fresh Institutional Supply & Demand Zones (OPT9 5M Close Confirmation + Sweep-Protected SL + 0.60% Floor)
         const isMetal = isGoldOrSilverAsset(targetSymbol);
-        const atrBufferMult = isMetal ? 0.45 : 0.40;
-        const targetRrr = isMetal ? 2.5 : 2.8;
-        const rrrLabel = isMetal ? '1:2.5' : '1:2.8';
-        const MIN_SL_PCT = 0.004; // 0.40% minimum SL floor to stop micro-wick hunts
+        const atrBufferMult = isMetal ? 0.50 : 0.45;
+        const targetRrr = isMetal ? 2.2 : 2.5;
+        const rrrLabel = isMetal ? '1:2.2' : '1:2.5';
+        const MIN_SL_PCT = 0.006; // 0.60% minimum SL floor to stop liquidity-hunt wicks
         const detectedZones = [];
-        const maxRiskPct = resolution === '240' ? 5.0 : (resolution === '60' ? 2.5 : 2.0);
+        const maxRiskPct = resolution === '240' ? 5.0 : (resolution === '60' ? 2.5 : 1.95);
         const maxAgeBars = resolution === '15' ? 250 : 120;
         const zoneStartIdx = Math.max(3, closedIdx - maxAgeBars);
 
@@ -397,18 +399,21 @@ class StrategyScanner {
             distUsd = parseFloat(Math.abs(currentPrice - freshDemand.entryLimit).toFixed(4));
             distPct = parseFloat((((currentPrice - freshDemand.entryLimit) / currentPrice) * 100).toFixed(2));
 
-            // Institutional OPT9 Retest + Anti-Invalidation & Anti-Knife Crash Guard
+            // Institutional OPT9 Retest: arm zone tap when reached; require 5M Bullish candle close before executing
             const isBearKnife = currentATR > 0 && (liveCandle.open - currentPrice) > (currentATR * 1.3);
             const touchedDemand = !isBearKnife &&
                                   ((closedCandle.low <= freshDemand.entryLimit && closedCandle.close > freshDemand.sl) ||
                                    (liveCandle.low <= freshDemand.entryLimit && currentPrice > freshDemand.sl)) &&
                                   currentPrice > freshDemand.sl;
-            if (touchedDemand) {
-                setupStatus = 'READY_FOR_EXECUTION';
-                setupStatusLabel = '🟢 SETUP READY: RETEST CONFIRMED';
-                simpleExplanation = `${tfLabel} OPT9 Bullish confluence (50/200 EMA + 4H aligned). Price tapped Demand Entry ($${freshDemand.entryLimit.toFixed(2)}). ${rrrLabel} RRR (+1.15R BE) long ready.`;
+            if (resolution === '15' && touchedDemand) {
+                this.armZoneTap(targetSymbol, freshDemand, currentPrice, currentATR);
+            }
+            const isArmed5m = resolution === '15' && this.armedZoneTaps.has(targetSymbol.toUpperCase());
+            setupStatus = 'WAITING_FOR_RETEST';
+            if (isArmed5m) {
+                setupStatusLabel = '🟠 ZONE TAPPED: WAITING 5M BULLISH CLOSE';
+                simpleExplanation = `${tfLabel} OPT9 Bullish zone tapped ($${freshDemand.entryLimit.toFixed(2)}). Anti-Hunt filter waiting for a 5M bullish candle to close before entering (${rrrLabel} RRR, sweep SL).`;
             } else {
-                setupStatus = 'WAITING_FOR_RETEST';
                 setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR PULLBACK';
                 simpleExplanation = `${tfLabel} OPT9 Bullish confluence (above 50/200 EMA & 4H aligned). Fresh Demand Entry at $${freshDemand.entryLimit.toFixed(2)} (SL: $${freshDemand.sl.toFixed(2)} | TP: $${freshDemand.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) above entry.`;
             }
@@ -417,18 +422,21 @@ class StrategyScanner {
             distUsd = parseFloat(Math.abs(freshSupply.entryLimit - currentPrice).toFixed(4));
             distPct = parseFloat((((freshSupply.entryLimit - currentPrice) / currentPrice) * 100).toFixed(2));
 
-            // Institutional OPT9 Retest + Anti-Invalidation & Anti-Knife Spike Guard
+            // Institutional OPT9 Retest: arm zone tap when reached; require 5M Bearish candle close before executing
             const isBullKnife = currentATR > 0 && (currentPrice - liveCandle.open) > (currentATR * 1.3);
             const touchedSupply = !isBullKnife &&
                                   ((closedCandle.high >= freshSupply.entryLimit && closedCandle.close < freshSupply.sl) ||
                                    (liveCandle.high >= freshSupply.entryLimit && currentPrice < freshSupply.sl)) &&
                                   currentPrice < freshSupply.sl;
-            if (touchedSupply) {
-                setupStatus = 'READY_FOR_EXECUTION';
-                setupStatusLabel = '🟢 SETUP READY: RETEST CONFIRMED';
-                simpleExplanation = `${tfLabel} OPT9 Bearish confluence (50/200 EMA + 4H aligned). Price tapped Supply Entry ($${freshSupply.entryLimit.toFixed(2)}). ${rrrLabel} RRR (+1.15R BE) short ready.`;
+            if (resolution === '15' && touchedSupply) {
+                this.armZoneTap(targetSymbol, freshSupply, currentPrice, currentATR);
+            }
+            const isArmed5m = resolution === '15' && this.armedZoneTaps.has(targetSymbol.toUpperCase());
+            setupStatus = 'WAITING_FOR_RETEST';
+            if (isArmed5m) {
+                setupStatusLabel = '🟠 ZONE TAPPED: WAITING 5M BEARISH CLOSE';
+                simpleExplanation = `${tfLabel} OPT9 Bearish zone tapped ($${freshSupply.entryLimit.toFixed(2)}). Anti-Hunt filter waiting for a 5M bearish candle to close before entering (${rrrLabel} RRR, sweep SL).`;
             } else {
-                setupStatus = 'WAITING_FOR_RETEST';
                 setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR RALLY';
                 simpleExplanation = `${tfLabel} OPT9 Bearish confluence (below 50/200 EMA & 4H aligned). Fresh Supply Entry at $${freshSupply.entryLimit.toFixed(2)} (SL: $${freshSupply.sl.toFixed(2)} | TP: $${freshSupply.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) below entry.`;
             }
@@ -846,6 +854,186 @@ class StrategyScanner {
                 this.logMessage(`[SCANNER ERROR - ${sym}]: ${err.message}`);
             }
         }
+        await this.checkArmed5mConfirmations().catch(() => {});
+    }
+
+    /**
+     * Arm a 15M Supply/Demand zone tap and wait for 5M candle-close confirmation before entering
+     */
+    armZoneTap(symbol, zone, tapPrice, atr14 = 0) {
+        const sym = String(symbol || '').toUpperCase();
+        if (!sym || !zone || !this.isRunning) return;
+        const zoneCat = String(zone.tradeCategory || '').toUpperCase();
+        const zoneTf = String(zone.timeframe || '').toUpperCase();
+        if (zoneCat.includes('SWING') || zoneTf === '4H') return;
+
+        const zoneKey = `${sym}_${zone.side}_${zone.entryLimit}_${zone.sl}`;
+        const baseZoneKey = `${sym}_${zone.side}_BASE_${zone.time || zone.createdIdx}`;
+        const prevExec = this.executedZones.get(zoneKey);
+        const prevBaseExec = this.executedZones.get(baseZoneKey);
+        const nowMs = Date.now();
+        if (
+            this.executingSymbols.has(sym) ||
+            (prevExec && (nowMs - prevExec) < (12 * 60 * 60 * 1000)) ||
+            (prevBaseExec && (nowMs - prevBaseExec) < (12 * 60 * 60 * 1000))
+        ) {
+            return;
+        }
+
+        const px = Number(tapPrice || zone.entryLimit);
+        const existing = this.armedZoneTaps.get(sym);
+        if (existing && (existing.zoneKey === zoneKey || existing.baseZoneKey === baseZoneKey)) {
+            if (Number.isFinite(px) && px > 0) {
+                existing.tapLow = Math.min(existing.tapLow, px);
+                existing.tapHigh = Math.max(existing.tapHigh, px);
+            }
+            if (atr14 > 0) existing.atr14 = atr14;
+            return;
+        }
+
+        const candle5mStart = Math.floor(nowMs / 300000) * 300000;
+        this.armedZoneTaps.set(sym, {
+            symbol: sym,
+            zone: { ...zone },
+            atr14: Number(atr14) || Math.abs(zone.entryLimit - zone.sl),
+            zoneKey,
+            baseZoneKey,
+            armedAtMs: nowMs,
+            armedCandle5mStart: candle5mStart,
+            lastChecked5mTime: 0,
+            tapLow: Number.isFinite(px) && px > 0 ? px : zone.entryLimit,
+            tapHigh: Number.isFinite(px) && px > 0 ? px : zone.entryLimit
+        });
+
+        const waitCandleType = zone.side === 'BUY' ? 'BULLISH (green)' : 'BEARISH (red)';
+        this.logMessage(
+            `🟠 [ZONE TAPPED - ${sym}] ${zone.type} @ $${zone.entryLimit} (Live: $${px}) — Waiting for 5M ${waitCandleType} candle close to confirm anti-hunt entry.`
+        );
+    }
+
+    /**
+     * Evaluate closed 5-minute candles for every armed 15M zone tap
+     */
+    async checkArmed5mConfirmations() {
+        if (!this.isRunning || this.armedZoneTaps.size === 0) return;
+        const nowMs = Date.now();
+
+        for (const [sym, armed] of Array.from(this.armedZoneTaps.entries())) {
+            if (this.executingSymbols.has(sym)) continue;
+            if ((nowMs - armed.armedAtMs) > (35 * 60 * 1000)) {
+                this.armedZoneTaps.delete(sym);
+                this.logMessage(`⌛ [5M EXPIRED - ${sym}] 15M ${armed.zone.type} tap expired after 35m without 5M confirmation close.`);
+                continue;
+            }
+
+            try {
+                const candles5m = await this.fetchDeltaCandles(sym, '5', 2);
+                if (!Array.isArray(candles5m) || candles5m.length < 3) continue;
+
+                // candles5m[-1] is currently forming; candles5m[-2] is the most recently CLOSED 5M candle
+                const closed5m = candles5m[candles5m.length - 2];
+                if (!closed5m || closed5m.time < armed.armedCandle5mStart) continue;
+                if (closed5m.time === armed.lastChecked5mTime) continue;
+                armed.lastChecked5mTime = closed5m.time;
+
+                for (const b of candles5m) {
+                    if (b.time >= armed.armedCandle5mStart && b.time <= closed5m.time) {
+                        armed.tapLow = Math.min(armed.tapLow, b.low);
+                        armed.tapHigh = Math.max(armed.tapHigh, b.high);
+                    }
+                }
+
+                // Invalidation check if closed 5M candle breaks past zone SL
+                if (armed.zone.side === 'BUY' && closed5m.close <= armed.zone.sl * 0.996) {
+                    this.armedZoneTaps.delete(sym);
+                    this.logMessage(`❌ [5M INVALIDATED - ${sym}] 5M candle closed below Demand SL ($${closed5m.close} <= $${armed.zone.sl}). Skipped.`);
+                    continue;
+                }
+                if (armed.zone.side === 'SELL' && closed5m.close >= armed.zone.sl * 1.004) {
+                    this.armedZoneTaps.delete(sym);
+                    this.logMessage(`❌ [5M INVALIDATED - ${sym}] 5M candle closed above Supply SL ($${closed5m.close} >= $${armed.zone.sl}). Skipped.`);
+                    continue;
+                }
+
+                const isBull5 = closed5m.close > closed5m.open;
+                const isBear5 = closed5m.close < closed5m.open;
+                const atr14 = armed.atr14 || Math.abs(armed.zone.entryLimit - armed.zone.sl);
+                const body5 = Math.abs(closed5m.close - closed5m.open);
+                if (atr14 > 0 && body5 > atr14 * 1.5) {
+                    // Wait out violent spike bar instead of entering on runaway candle
+                    continue;
+                }
+
+                const confirmedBuy = armed.zone.side === 'BUY' &&
+                    isBull5 &&
+                    closed5m.close > armed.zone.sl &&
+                    (closed5m.close - armed.zone.entryLimit) <= atr14 * 0.85;
+
+                const confirmedSell = armed.zone.side === 'SELL' &&
+                    isBear5 &&
+                    closed5m.close < armed.zone.sl &&
+                    (armed.zone.entryLimit - closed5m.close) <= atr14 * 0.85;
+
+                if (!confirmedBuy && !confirmedSell) {
+                    continue;
+                }
+
+                // Confirmed by closed 5M directional candle! Compute sweep-protected anti-hunt SL & TP
+                const fillEntry = parseFloat(Number(closed5m.close).toFixed(4));
+                const isMetal = isGoldOrSilverAsset(sym);
+                const targetRrr = isMetal ? 2.2 : 2.5;
+                const rrrLabel = isMetal ? '1:2.2' : '1:2.5';
+                const minSlFloor = 0.006; // 0.60% minimum anti-hunt floor
+                const sweepAtrMult = 0.45;
+
+                const finalSl = confirmedBuy
+                    ? Math.min(armed.zone.sl, armed.tapLow - (atr14 * sweepAtrMult), fillEntry * (1 - minSlFloor))
+                    : Math.max(armed.zone.sl, armed.tapHigh + (atr14 * sweepAtrMult), fillEntry * (1 + minSlFloor));
+
+                const riskDist = Math.abs(fillEntry - finalSl);
+                const riskPct = (riskDist / fillEntry) * 100;
+                if (riskDist <= 0 || riskPct > 1.95) {
+                    this.armedZoneTaps.delete(sym);
+                    this.logMessage(`⏭️ [5M SKIPPED - ${sym}] Sweep-protected SL distance (${riskPct.toFixed(2)}%) exceeds 1.95% safety cap.`);
+                    continue;
+                }
+
+                const finalTp = confirmedBuy
+                    ? fillEntry + (riskDist * targetRrr)
+                    : fillEntry - (riskDist * targetRrr);
+
+                const confirmedZone = {
+                    ...armed.zone,
+                    entryLimit: fillEntry,
+                    sl: parseFloat(finalSl.toFixed(4)),
+                    tp: parseFloat(finalTp.toFixed(4)),
+                    rrrNum: targetRrr,
+                    rrrLabel,
+                    rrr: `${rrrLabel} (+1.15R BE)`,
+                    riskDist: parseFloat(riskDist.toFixed(4)),
+                    rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
+                    riskPct: parseFloat(riskPct.toFixed(2))
+                };
+
+                this.armedZoneTaps.delete(sym);
+
+                // Keep UI status synchronized
+                const st = this.symbolStatuses.get(sym);
+                if (st?.scalp15m) {
+                    st.scalp15m.setupStatus = 'READY_FOR_EXECUTION';
+                    st.scalp15m.setupStatusLabel = '🟢 SETUP READY: 5M CLOSE CONFIRMED';
+                    st.scalp15m.targetZone = confirmedZone;
+                }
+
+                this.logMessage(
+                    `✅ [5M ${confirmedBuy ? 'BULLISH' : 'BEARISH'} CLOSE CONFIRMED - ${sym}] Close: $${fillEntry} | Anti-Hunt Sweep SL: $${confirmedZone.sl} (${confirmedZone.riskPct}%) | TP: $${confirmedZone.tp} (${rrrLabel})`
+                );
+
+                await this.processReadySignal(sym, confirmedZone, fillEntry, 'M5_CONFIRMED_CLOSE');
+            } catch (err) {
+                console.warn(`[5M Confirmation - ${sym}]`, err.message);
+            }
+        }
     }
 
     /**
@@ -971,16 +1159,23 @@ class StrategyScanner {
             return;
         }
         const zoneKey = `${sym}_${zone.side}_${zone.entryLimit}_${zone.sl}`;
+        const baseZoneKey = `${sym}_${zone.side}_BASE_${zone.time || zone.createdIdx}`;
         const nowMs = Date.now();
         const prevExec = this.executedZones.get(zoneKey);
+        const prevBaseExec = this.executedZones.get(baseZoneKey);
 
         // Strict concurrency & cooldown deduplication (prevents duplicate trades on rapid ticks)
-        if (this.executingSymbols.has(sym) || (prevExec && (nowMs - prevExec) < (12 * 60 * 60 * 1000))) {
+        if (
+            this.executingSymbols.has(sym) ||
+            (prevExec && (nowMs - prevExec) < (12 * 60 * 60 * 1000)) ||
+            (prevBaseExec && (nowMs - prevBaseExec) < (12 * 60 * 60 * 1000))
+        ) {
             return;
         }
 
         this.executingSymbols.add(sym);
         this.executedZones.set(zoneKey, nowMs);
+        this.executedZones.set(baseZoneKey, nowMs);
 
         try {
             // FOREX OANDA ASSETS (XAUUSD & XAGUSD): Strictly ALERT-ONLY — NEVER auto-execute on Delta Exchange!
@@ -1246,7 +1441,7 @@ class StrategyScanner {
                                 is_rejected: !isExecuted,
                                 status: isExecuted ? 'EXECUTED' : 'REJECTED',
                                 reject_reason: rejectReason,
-                                order_type: `Market (${actualLev}x • ${triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
+                                order_type: `Market (${actualLev}x • ${triggerSource === 'M5_CONFIRMED_CLOSE' ? '5M Confirmed Close' : triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
                                 order_id: finalOrderId || 'REJECTED',
                                 entry_time: new Date().toISOString()
                             });
@@ -1426,7 +1621,7 @@ class StrategyScanner {
 
         if (!this.isRunning || this.executingSymbols.has(sym)) return;
 
-        // Variant D + OPT9 Anti-Hunt: Auto-execute 15M Institutional Zone Retests (Anti-Knife Guard blocks crash spikes)
+        // Variant D + OPT9 Anti-Hunt: Arm 15M zone tap on WebSocket tick, wait for closed 5M directional candle before executing!
         const execFrames = [cached.scalp15m].filter(Boolean);
         for (const tf of execFrames) {
             const z = tf.targetZone;
@@ -1436,16 +1631,15 @@ class StrategyScanner {
                 const isBearKnife = liveAtr > 0 && (liveOpen - livePrice) > (liveAtr * 1.3);
                 const isBullKnife = liveAtr > 0 && (livePrice - liveOpen) > (liveAtr * 1.3);
 
-                // Anti-invalidation & Anti-Knife guard: must reach target entryLimit, hold inside SL, and not crash > 1.3x ATR in one bar
+                // Anti-invalidation & Anti-Knife guard: arm zone tap and track wick extreme until 5M candle closes
                 const hitDemand = z.type === 'DEMAND' && z.entryLimit !== undefined && livePrice <= z.entryLimit && livePrice > z.sl && !isBearKnife;
                 const hitSupply = z.type === 'SUPPLY' && z.entryLimit !== undefined && livePrice >= z.entryLimit && livePrice < z.sl && !isBullKnife;
 
                 if (hitDemand || hitSupply) {
-                    tf.setupStatus = 'READY_FOR_EXECUTION';
-                    tf.setupStatusLabel = '🟢 SETUP READY: REAL-TIME RETEST CONFIRMED';
-                    this.processReadySignal(sym, z, livePrice, hitDemand ? 'WS_DEMAND_RETEST' : 'WS_SUPPLY_RETEST')
-                        .catch(e => console.error(`[Scanner WS Exec - ${sym}]`, e.message));
-                    return;
+                    this.armZoneTap(sym, z, livePrice, liveAtr);
+                    tf.setupStatusLabel = hitDemand
+                        ? '🟠 ZONE TAPPED: WAITING 5M BULLISH CLOSE'
+                        : '🟠 ZONE TAPPED: WAITING 5M BEARISH CLOSE';
                 }
 
                 // Trigger Stage 2 Approaching alert for crypto only (Gold/Silver alert strictly at execution/entry tap)
@@ -1659,6 +1853,9 @@ class StrategyScanner {
         this.pollForexQuotes().catch(() => {});
         this.scanOnce();
         this.timer = setInterval(() => this.scanOnce(), this.intervalMs);
+        this.m5CheckTimer = setInterval(() => {
+            if (this.armedZoneTaps.size > 0) this.checkArmed5mConfirmations().catch(() => {});
+        }, 15000);
         this.forexTimer = setInterval(() => this.pollForexQuotes().catch(() => {}), 20000);
         this.startWebSocket();
     }
@@ -1667,6 +1864,10 @@ class StrategyScanner {
         if (this.timer) {
             clearInterval(this.timer);
             this.timer = null;
+        }
+        if (this.m5CheckTimer) {
+            clearInterval(this.m5CheckTimer);
+            this.m5CheckTimer = null;
         }
         if (this.forexTimer) {
             clearInterval(this.forexTimer);
