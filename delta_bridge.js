@@ -154,7 +154,7 @@ function decryptVaultValueIfPossible(packed) {
         decipher.setAuthTag(Buffer.from(tag, 'hex'));
         let out = decipher.update(data, 'hex', 'utf8');
         out += decipher.final('utf8');
-        return out;
+        return out.replace(/\s+/g, '');
     } catch (_) {
         return null;
     }
@@ -213,14 +213,16 @@ async function loadRuntimeDeltaKeysFromDb() {
 }
 
 async function saveRuntimeDeltaKeys(apiKey, apiSecret, environment = 'live_india', slot = 'default') {
+    const cleanKey = String(apiKey || '').replace(/\s+/g, '');
+    const cleanSecret = String(apiSecret || '').replace(/\s+/g, '');
     const cleanSlot = slot === 'trader2' ? 'trader2' : 'default';
     if (cleanSlot === 'trader2') {
-        runtimeTrader2Override = { api_key: apiKey, api_secret: apiSecret, environment };
+        runtimeTrader2Override = { api_key: cleanKey, api_secret: cleanSecret, environment };
     } else {
-        runtimeDeltaOverride = { api_key: apiKey, api_secret: apiSecret, environment };
+        runtimeDeltaOverride = { api_key: cleanKey, api_secret: cleanSecret, environment };
         try {
             const fileConf = fs.existsSync(CONFIG_FILE) ? JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8')) : {};
-            fileConf.delta = { ...(fileConf.delta || {}), api_key: apiKey, api_secret: apiSecret, environment };
+            fileConf.delta = { ...(fileConf.delta || {}), api_key: cleanKey, api_secret: cleanSecret, environment };
             fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileConf, null, 2));
         } catch (_) {}
     }
@@ -233,7 +235,7 @@ async function saveRuntimeDeltaKeys(apiKey, apiSecret, environment = 'live_india
                 `INSERT INTO public.delta_runtime_config (id, api_key, api_secret, environment, updated_at)
                  VALUES ($1, $2, $3, $4, NOW())
                  ON CONFLICT (id) DO UPDATE SET api_key = EXCLUDED.api_key, api_secret = EXCLUDED.api_secret, environment = EXCLUDED.environment, updated_at = NOW()`,
-                [cleanSlot, apiKey, apiSecret, environment]
+                [cleanSlot, cleanKey, cleanSecret, environment]
             );
         } catch (err) {
             console.warn(`[Delta Bridge] Failed persisting ${cleanSlot} runtime keys to Postgres:`, err.message);
@@ -2058,8 +2060,8 @@ function startServer() {
             req.on('end', async () => {
                 try {
                     const data = JSON.parse(body || '{}');
-                    const apiKey = String(data.apiKey || data.api_key || '').trim();
-                    const apiSecret = String(data.apiSecret || data.api_secret || '').trim();
+                    const apiKey = String(data.apiKey || data.api_key || '').replace(/\s+/g, '');
+                    const apiSecret = String(data.apiSecret || data.api_secret || '').replace(/\s+/g, '');
                     const environment = String(data.environment || 'live_india').trim();
                     const slot = data.slot === 'trader2' ? 'trader2' : 'default';
                     if (!apiKey || !apiSecret) {
@@ -2106,8 +2108,8 @@ function startServer() {
             req.on('end', async () => {
                 try {
                     const data = JSON.parse(body || '{}');
-                    const apiKey = String(data.apiKey || '').trim();
-                    const apiSecret = String(data.apiSecret || '').trim();
+                    const apiKey = String(data.apiKey || '').replace(/\s+/g, '');
+                    const apiSecret = String(data.apiSecret || '').replace(/\s+/g, '');
                     const environment = String(data.environment || 'live_india').trim();
                     if (!apiKey || !apiSecret) {
                         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -2155,6 +2157,68 @@ function startServer() {
                 } catch (e) {
                     res.writeHead(400, { 'Content-Type': 'application/json' });
                     return res.end(JSON.stringify({ success: false, error: e.message }));
+                }
+            });
+            return;
+        }
+
+        // Server-to-Server Wallet & Positions Relay via Render Static IP (74.220.48.143)
+        if (req.method === 'POST' && cleanPath === '/api/user-wallet') {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ connected: false, error: 'FORBIDDEN' }));
+            }
+            let body = '';
+            req.on('data', chunk => body += chunk);
+            req.on('end', async () => {
+                try {
+                    const data = JSON.parse(body || '{}');
+                    const apiKey = String(data.apiKey || '').replace(/\s+/g, '');
+                    const apiSecret = String(data.apiSecret || '').replace(/\s+/g, '');
+                    const environment = String(data.environment || 'live_india').trim();
+                    if (!apiKey || !apiSecret) {
+                        res.writeHead(400, { 'Content-Type': 'application/json' });
+                        return res.end(JSON.stringify({ connected: false, error: 'MISSING_KEYS' }));
+                    }
+                    const relayConf = {
+                        ...liveConf,
+                        delta: { api_key: apiKey, api_secret: apiSecret, environment, auto_execute: true }
+                    };
+                    const [balRes, posRes, ordRes] = await Promise.all([
+                        fetchDeltaBalance(relayConf),
+                        fetchDeltaPositions(relayConf),
+                        fetchDeltaOrders(relayConf)
+                    ]);
+                    const balances = Array.isArray(balRes.raw) ? balRes.raw : [];
+                    let totalEquityUsd = 0, availableMarginUsd = 0, totalUnrealizedPnl = 0;
+                    for (const b of balances) {
+                        const bal = parseFloat(b.balance || 0);
+                        const avail = parseFloat(b.available_balance || 0);
+                        const uPnl = parseFloat(b.unrealized_pnl || 0);
+                        if (b.asset_symbol === 'USDT' || b.asset_symbol === 'USD' || b.asset_symbol === 'USD_COLLATERAL') {
+                            totalEquityUsd += bal; availableMarginUsd += avail; totalUnrealizedPnl += uPnl;
+                        } else if (b.asset_symbol === 'INR') {
+                            totalEquityUsd += bal / 84.0; availableMarginUsd += avail / 84.0; totalUnrealizedPnl += uPnl / 84.0;
+                        }
+                    }
+                    const errCode = balRes.response?.error?.code || balRes.reason || balRes.error || null;
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({
+                        connected: Boolean(balRes.success),
+                        equityUsd: totalEquityUsd,
+                        equityInr: totalEquityUsd * 84.0,
+                        availableMarginUsd,
+                        availableMarginInr: availableMarginUsd * 84.0,
+                        unrealizedPnlUsd: totalUnrealizedPnl,
+                        unrealizedPnlInr: totalUnrealizedPnl * 84.0,
+                        rawPositions: (posRes.positions || []).map(p => ({ ...p, size: p.rawSize !== undefined ? p.rawSize : p.size })),
+                        rawOrders: ordRes.orders || [],
+                        error: balRes.success ? null : errCode
+                    }));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ connected: false, error: e.message }));
                 }
             });
             return;
