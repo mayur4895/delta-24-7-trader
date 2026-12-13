@@ -2224,6 +2224,66 @@ function startServer() {
             return;
         }
 
+        // Server-to-Server Order History Relay via Render Static IP (74.220.48.143)
+        if (req.method === 'POST' && cleanPath === '/api/user-history') {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, error: 'FORBIDDEN' }));
+            }
+            let body = '';
+            req.on('data', chunk => body += chunk);
+            req.on('end', async () => {
+                try {
+                    const data = JSON.parse(body || '{}');
+                    const apiKey = String(data.apiKey || '').replace(/\s+/g, '');
+                    const apiSecret = String(data.apiSecret || '').replace(/\s+/g, '');
+                    const environment = String(data.environment || 'live_india').trim();
+                    const pageSize = Math.min(200, Math.max(20, Number(data.pageSize) || 100));
+                    if (!apiKey || !apiSecret) {
+                        res.writeHead(400, { 'Content-Type': 'application/json' });
+                        return res.end(JSON.stringify({ success: false, orders: [], error: 'MISSING_KEYS' }));
+                    }
+                    const host = getDeltaBaseUrl(environment);
+                    const pathOnly = '/v2/orders/history';
+                    const query = `page_size=${pageSize}`;
+                    const timestamp = Math.floor(Date.now() / 1000).toString();
+                    const signature = createDeltaSignature(apiSecret, 'GET', timestamp, `${pathOnly}?${query}`);
+                    const histData = await new Promise((resolve) => {
+                        const r = https.request({
+                            hostname: host,
+                            path: `${pathOnly}?${query}`,
+                            method: 'GET',
+                            headers: { 'api-key': apiKey, timestamp, signature, 'User-Agent': 'Mozilla/5.0' }
+                        }, (resp) => {
+                            let buf = '';
+                            resp.on('data', c => buf += c);
+                            resp.on('end', () => {
+                                try {
+                                    const parsed = JSON.parse(buf);
+                                    resolve({ ok: resp.statusCode === 200, parsed });
+                                } catch (err) {
+                                    resolve({ ok: false, parsed: { error: { message: err.message } } });
+                                }
+                            });
+                        });
+                        r.on('error', err => resolve({ ok: false, parsed: { error: { message: err.message } } }));
+                        r.end();
+                    });
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({
+                        success: histData.ok && Array.isArray(histData.parsed?.result),
+                        orders: Array.isArray(histData.parsed?.result) ? histData.parsed.result : [],
+                        error: histData.ok ? null : (histData.parsed?.error?.code || histData.parsed?.error?.message || 'HISTORY_FETCH_FAILED')
+                    }));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: false, orders: [], error: e.message }));
+                }
+            });
+            return;
+        }
+
         // Combined Execution & Rejection Audit Logs endpoint
         if (req.method === 'GET' && cleanPath === '/api/execution-logs') {
             const limitParam = Number(urlObj.searchParams.get('limit') || 40);
