@@ -72,9 +72,10 @@ class StrategyScanner {
         this.lastBarTimes = new Map();
         this.alertedZones = new Map(); // key -> timestamp (strictly prevents multiple duplicate alerts)
         this.executedZones = new Map(); // key -> timestamp (prevents double order firing across WS ticks)
-        this.armedZoneTaps = new Map(); // symbol -> tapped 15M zone waiting for 5M candle close confirmation
+        this.armedZoneTaps = new Map(); // kept for backwards-compat status inspection
         this.last5mSweepEvaluated = new Map(); // symbol -> closed 5M candle time already checked for Shark Sweep
-        this.lastComboTradeAt = new Map(); // symbol -> timestamp of last COMBO execution (cooldown guard)
+        this.last15mSweepEvaluated = new Map(); // symbol -> closed 15M candle time already checked for Shark Sweep
+        this.lastComboTradeAt = new Map(); // symbol -> timestamp of last MERGE_SMC_PLUS_SHARK execution
         this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
         this.m5CheckTimer = null;
         this.trackedPositions = new Map(); // symbol -> array of active open positions for +1R breakeven lock
@@ -257,25 +258,27 @@ class StrategyScanner {
         const currentEMA200 = emas200[closedIdx];
         const currentATR = atrs[closedIdx];
 
-        const localBull = closedCandle.close > currentEMA && closedCandle.close > currentEMA200;
-        const localBear = closedCandle.close < currentEMA && closedCandle.close < currentEMA200;
+        const localBull50 = closedCandle.close > currentEMA;
+        const localBear50 = closedCandle.close < currentEMA;
+        const localBull = localBull50 && closedCandle.close > currentEMA200;
+        const localBear = localBear50 && closedCandle.close < currentEMA200;
         const htTrend = options.htTrend || null;
 
-        let trend = localBull ? 'BULLISH' : localBear ? 'BEARISH' : 'NEUTRAL';
+        // SMC OB Trend (4H 50/200 EMA + local 50 EMA -> 64.2% 1Y WR) & Strong Trend (4H + local 50/200 EMA -> Shark 15M)
+        let trend = localBull50 ? 'BULLISH' : localBear50 ? 'BEARISH' : 'NEUTRAL';
+        let strongTrend = localBull ? 'BULLISH' : localBear ? 'BEARISH' : 'NEUTRAL';
         if ((resolution === '15' || resolution === '60') && htTrend && htTrend !== 'NEUTRAL') {
-            if (localBull && htTrend === 'BULLISH') trend = 'BULLISH';
-            else if (localBear && htTrend === 'BEARISH') trend = 'BEARISH';
-            else trend = 'NEUTRAL';
+            trend = (localBull50 && htTrend === 'BULLISH') ? 'BULLISH' : (localBear50 && htTrend === 'BEARISH') ? 'BEARISH' : 'NEUTRAL';
+            strongTrend = (localBull && htTrend === 'BULLISH') ? 'BULLISH' : (localBear && htTrend === 'BEARISH') ? 'BEARISH' : 'NEUTRAL';
         }
         const isBullishTrend = trend === 'BULLISH';
         const isBearishTrend = trend === 'BEARISH';
 
-        // 2. Identify Fresh Institutional Supply & Demand Zones (COMBO Shark Sweep + 5M Close C5: 0.50xATR / 0.65% Floor)
+        // 2. MERGE_SMC_PLUS_SHARK: Clean SMC (Liquidity Sweep -> Displacement CHoCH/BOS -> Order Block Retest, 1:2.2, >=0.65% SL floor)
         const isMetal = isGoldOrSilverAsset(targetSymbol);
-        const atrBufferMult = 0.50;
-        const targetRrr = isMetal ? 2.2 : 2.5;
-        const rrrLabel = isMetal ? '1:2.2' : '1:2.5';
-        const MIN_SL_PCT = 0.0065; // 0.65% minimum SL floor to stop liquidity-hunt wicks
+        const targetRrr = 2.2;
+        const rrrLabel = '1:2.2';
+        const MIN_SL_PCT = 0.0065; // 0.65% minimum SL floor
         const detectedZones = [];
         const maxRiskPct = resolution === '240' ? 5.0 : (resolution === '60' ? 2.5 : 1.95);
 
@@ -285,108 +288,199 @@ class StrategyScanner {
             if (candles[s].high > swingHigh15) swingHigh15 = candles[s].high;
             if (candles[s].low < swingLow15) swingLow15 = candles[s].low;
         }
-        const maxAgeBars = resolution === '15' ? 250 : 120;
-        const zoneStartIdx = Math.max(3, closedIdx - maxAgeBars);
 
-        for (let i = zoneStartIdx; i <= closedIdx; i++) {
-            const p1 = candles[i - 1]; // Displacement candle
-            const base = candles[i - 2]; // Base candle
-            const prev = candles[i - 3]; // Prior candle for 3-candle swing protection
-            const atr = atrs[i - 1];
-            const p1Body = Math.abs(p1.close - p1.open);
+        // Identify confirmed structural pivot swing highs & lows (left=3, right=2 bars, zero lookahead)
+        const swingHighs = [];
+        const swingLows = [];
+        for (let s = 3; s <= closedIdx - 2; s++) {
+            const h = candles[s].high;
+            const l = candles[s].low;
+            let isH = true;
+            let isL = true;
+            for (let k = s - 3; k <= s + 2; k++) {
+                if (k === s) continue;
+                if (candles[k].high >= h) isH = false;
+                if (candles[k].low <= l) isL = false;
+            }
+            if (isH) swingHighs.push({ idx: s, confirmedAt: s + 2, price: h, swept: false });
+            if (isL) swingLows.push({ idx: s, confirmedAt: s + 2, price: l, swept: false });
+        }
 
-            // Demand Zone (Bullish base before explosive expansion)
-            if (p1.close > p1.open && p1Body >= atr * 1.5 && p1.close > base.high) {
-                const top = parseFloat(Math.max(base.open, base.close).toFixed(4));
-                const bottom = parseFloat(base.low.toFixed(4));
-                const entry = isMetal
-                    ? parseFloat((bottom + (top - bottom) * 0.35).toFixed(4))
-                    : top;
-                const swingLow = Math.min(base.low, p1.low, prev.low);
-                const rawSl = swingLow - (atr * atrBufferMult);
-                const minFloorSl = entry * (1 - MIN_SL_PCT);
-                const sl = parseFloat(Math.min(rawSl, minFloorSl).toFixed(4));
-                const risk = Math.abs(entry - sl);
-                const riskPct = (risk / entry) * 100;
+        const scanStartIdx = Math.max(5, closedIdx - 160);
+        let shPtr = 0;
+        let slPtr = 0;
+        const activeHighs = [];
+        const activeLows = [];
+        let recentBullSweep = null;
+        let recentBearSweep = null;
 
-                if (risk > 0 && riskPct <= maxRiskPct && risk <= atr * 4.0) {
-                    const tp = parseFloat((entry + (risk * targetRrr)).toFixed(4));
-                    const tradeClass = this.classifyTrade(riskPct, resolution);
+        for (let i = 5; i <= closedIdx; i++) {
+            while (shPtr < swingHighs.length && swingHighs[shPtr].confirmedAt <= i) {
+                activeHighs.push(swingHighs[shPtr++]);
+                if (activeHighs.length > 25) activeHighs.shift();
+            }
+            while (slPtr < swingLows.length && swingLows[slPtr].confirmedAt <= i) {
+                activeLows.push(swingLows[slPtr++]);
+                if (activeLows.length > 25) activeLows.shift();
+            }
+            if (i < scanStartIdx) continue;
 
-                    detectedZones.push({
-                        type: 'DEMAND',
-                        side: 'BUY',
-                        top,
-                        bottom,
-                        sl: sl,
-                        entryLimit: entry,
-                        tp: tp,
-                        rrrNum: targetRrr,
-                        rrrLabel,
-                        riskDist: parseFloat(risk.toFixed(4)),
-                        rewardDist: parseFloat((risk * targetRrr).toFixed(4)),
-                        riskPct: parseFloat(riskPct.toFixed(2)),
-                        tradeCategory: tradeClass.category,
-                        expectedDuration: tradeClass.duration,
-                        timeframe: tradeClass.timeframe,
-                        time: base.time,
-                        createdIdx: i,
-                        mitigated: false
-                    });
+            const bar = candles[i];
+            const atr = atrs[i];
+            if (!atr || atr <= 0) continue;
+
+            // Step A: Sell-Side Liquidity Sweep (low dips below prior Swing Low)
+            for (let k = activeLows.length - 1; k >= 0; k--) {
+                const sw = activeLows[k];
+                if (i - sw.idx > 60 || i - sw.idx < 4) continue;
+                if (!sw.swept && bar.low < sw.price) {
+                    sw.swept = true;
+                    const prevSH = activeHighs.filter(h => h.idx < i && h.idx >= sw.idx - 15).slice(-1)[0]
+                        || activeHighs.filter(h => h.idx < i).slice(-1)[0];
+                    if (prevSH) {
+                        recentBullSweep = { sweepLow: bar.low, sweepBar: i, chochLevel: prevSH.price, sweptLevel: sw.price };
+                    }
+                    break;
                 }
             }
+            if (recentBullSweep) {
+                if (i - recentBullSweep.sweepBar > 10) recentBullSweep = null;
+                else if (bar.low < recentBullSweep.sweepLow) recentBullSweep.sweepLow = bar.low;
+            }
 
-            // Supply Zone (Bearish base before explosive plunge)
-            if (p1.open > p1.close && p1Body >= atr * 1.5 && p1.close < base.low) {
-                const top = parseFloat(base.high.toFixed(4));
-                const bottom = parseFloat(Math.min(base.open, base.close).toFixed(4));
-                const entry = isMetal
-                    ? parseFloat((top - (top - bottom) * 0.35).toFixed(4))
-                    : bottom;
-                const swingHigh = Math.max(base.high, p1.high, prev.high);
-                const rawSl = swingHigh + (atr * atrBufferMult);
-                const minFloorSl = entry * (1 + MIN_SL_PCT);
-                const sl = parseFloat(Math.max(rawSl, minFloorSl).toFixed(4));
-                const risk = Math.abs(sl - entry);
-                const riskPct = (risk / entry) * 100;
-
-                if (risk > 0 && riskPct <= maxRiskPct && risk <= atr * 4.0) {
-                    const tp = parseFloat((entry - (risk * targetRrr)).toFixed(4));
-                    const tradeClass = this.classifyTrade(riskPct, resolution);
-
-                    detectedZones.push({
-                        type: 'SUPPLY',
-                        side: 'SELL',
-                        top,
-                        bottom,
-                        sl: sl,
-                        entryLimit: entry,
-                        tp: tp,
-                        rrrNum: targetRrr,
-                        rrrLabel,
-                        riskDist: parseFloat(risk.toFixed(4)),
-                        rewardDist: parseFloat((risk * targetRrr).toFixed(4)),
-                        riskPct: parseFloat(riskPct.toFixed(2)),
-                        tradeCategory: tradeClass.category,
-                        expectedDuration: tradeClass.duration,
-                        timeframe: tradeClass.timeframe,
-                        time: base.time,
-                        createdIdx: i,
-                        mitigated: false
-                    });
+            // Step A (Bear): Buy-Side Liquidity Sweep (high spikes above prior Swing High)
+            for (let k = activeHighs.length - 1; k >= 0; k--) {
+                const sw = activeHighs[k];
+                if (i - sw.idx > 60 || i - sw.idx < 4) continue;
+                if (!sw.swept && bar.high > sw.price) {
+                    sw.swept = true;
+                    const prevSL = activeLows.filter(l => l.idx < i && l.idx >= sw.idx - 15).slice(-1)[0]
+                        || activeLows.filter(l => l.idx < i).slice(-1)[0];
+                    if (prevSL) {
+                        recentBearSweep = { sweepHigh: bar.high, sweepBar: i, chochLevel: prevSL.price, sweptLevel: sw.price };
+                    }
+                    break;
                 }
+            }
+            if (recentBearSweep) {
+                if (i - recentBearSweep.sweepBar > 10) recentBearSweep = null;
+                else if (bar.high > recentBearSweep.sweepHigh) recentBearSweep.sweepHigh = bar.high;
+            }
+
+            // Step B: Displacement + CHoCH/BOS -> Order Block (+ optional FVG tag)
+            if (recentBullSweep && bar.close > recentBullSweep.chochLevel && bar.close > bar.open) {
+                let hasDisp = false;
+                let hasFvg = false;
+                const obBar = candles[recentBullSweep.sweepBar];
+                const bottom = parseFloat(recentBullSweep.sweepLow.toFixed(4));
+                let obTop = obBar.open > obBar.close ? obBar.high : Math.max(obBar.open, obBar.close);
+                for (let m = recentBullSweep.sweepBar; m <= i; m++) {
+                    const cm = candles[m];
+                    if (cm.close > cm.open && Math.abs(cm.close - cm.open) >= (atrs[m] || atr) * 1.3) hasDisp = true;
+                    if (cm.close < cm.open) obTop = cm.high;
+                    if (m >= 2 && candles[m].low > candles[m - 2].high) hasFvg = true;
+                }
+                if (hasDisp) {
+                    const entry = parseFloat(obTop.toFixed(4));
+                    const sl = parseFloat(Math.min(recentBullSweep.sweepLow - (atr * 0.45), entry * (1 - MIN_SL_PCT)).toFixed(4));
+                    const risk = entry - sl;
+                    const riskPct = (risk / entry) * 100;
+                    if (risk > 0 && riskPct >= 0.2 && riskPct <= maxRiskPct) {
+                        const tp = parseFloat((entry + (risk * targetRrr)).toFixed(4));
+                        const tradeClass = this.classifyTrade(riskPct, resolution);
+                        detectedZones.push({
+                            type: 'DEMAND',
+                            side: 'BUY',
+                            top: entry,
+                            bottom,
+                            sl,
+                            entryLimit: entry,
+                            tp,
+                            hasFvg,
+                            sweptLevel: parseFloat(recentBullSweep.sweptLevel.toFixed(4)),
+                            chochLevel: parseFloat(recentBullSweep.chochLevel.toFixed(4)),
+                            rrrNum: targetRrr,
+                            rrrLabel,
+                            riskDist: parseFloat(risk.toFixed(4)),
+                            rewardDist: parseFloat((risk * targetRrr).toFixed(4)),
+                            riskPct: parseFloat(riskPct.toFixed(2)),
+                            tradeCategory: tradeClass.category,
+                            expectedDuration: tradeClass.duration,
+                            timeframe: tradeClass.timeframe,
+                            time: obBar.time,
+                            createdIdx: i,
+                            mitigated: false
+                        });
+                    }
+                }
+                recentBullSweep = null;
+            }
+
+            if (recentBearSweep && bar.close < recentBearSweep.chochLevel && bar.close < bar.open) {
+                let hasDisp = false;
+                let hasFvg = false;
+                const obBar = candles[recentBearSweep.sweepBar];
+                const top = parseFloat(recentBearSweep.sweepHigh.toFixed(4));
+                let obBot = obBar.close > obBar.open ? obBar.low : Math.min(obBar.open, obBar.close);
+                for (let m = recentBearSweep.sweepBar; m <= i; m++) {
+                    const cm = candles[m];
+                    if (cm.open > cm.close && Math.abs(cm.close - cm.open) >= (atrs[m] || atr) * 1.3) hasDisp = true;
+                    if (cm.close > cm.open) obBot = cm.low;
+                    if (m >= 2 && candles[m].high < candles[m - 2].low) hasFvg = true;
+                }
+                if (hasDisp) {
+                    const entry = parseFloat(obBot.toFixed(4));
+                    const sl = parseFloat(Math.max(recentBearSweep.sweepHigh + (atr * 0.45), entry * (1 + MIN_SL_PCT)).toFixed(4));
+                    const risk = sl - entry;
+                    const riskPct = (risk / entry) * 100;
+                    if (risk > 0 && riskPct >= 0.2 && riskPct <= maxRiskPct) {
+                        const tp = parseFloat((entry - (risk * targetRrr)).toFixed(4));
+                        const tradeClass = this.classifyTrade(riskPct, resolution);
+                        detectedZones.push({
+                            type: 'SUPPLY',
+                            side: 'SELL',
+                            top,
+                            bottom: entry,
+                            sl,
+                            entryLimit: entry,
+                            tp,
+                            hasFvg,
+                            sweptLevel: parseFloat(recentBearSweep.sweptLevel.toFixed(4)),
+                            chochLevel: parseFloat(recentBearSweep.chochLevel.toFixed(4)),
+                            rrrNum: targetRrr,
+                            rrrLabel,
+                            riskDist: parseFloat(risk.toFixed(4)),
+                            rewardDist: parseFloat((risk * targetRrr).toFixed(4)),
+                            riskPct: parseFloat(riskPct.toFixed(2)),
+                            tradeCategory: tradeClass.category,
+                            expectedDuration: tradeClass.duration,
+                            timeframe: tradeClass.timeframe,
+                            time: obBar.time,
+                            createdIdx: i,
+                            mitigated: false
+                        });
+                    }
+                }
+                recentBearSweep = null;
             }
         }
 
-        // Check zone mitigation strictly AFTER zone formation candle against V6 target entry level
+        // Leg 1 Mitigation & 48-bar Expiry Check
+        const maxZoneLife = resolution === '15' ? 48 : 36;
         for (let z = 0; z < detectedZones.length; z++) {
             const zone = detectedZones[z];
+            if ((closedIdx - zone.createdIdx) > maxZoneLife) {
+                zone.mitigated = true;
+                continue;
+            }
             for (let k = zone.createdIdx + 1; k < closedIdx; k++) {
                 if (zone.type === 'DEMAND' && candles[k].low <= zone.entryLimit) {
                     zone.mitigated = true;
+                    break;
                 }
                 if (zone.type === 'SUPPLY' && candles[k].high >= zone.entryLimit) {
                     zone.mitigated = true;
+                    break;
                 }
             }
         }
@@ -408,55 +502,132 @@ class StrategyScanner {
             distUsd = parseFloat(Math.abs(currentPrice - freshDemand.entryLimit).toFixed(4));
             distPct = parseFloat((((currentPrice - freshDemand.entryLimit) / currentPrice) * 100).toFixed(2));
 
-            // Institutional OPT9 Retest: arm zone tap when reached; require 5M Bullish candle close before executing
-            const isBearKnife = currentATR > 0 && (liveCandle.open - currentPrice) > (currentATR * 1.3);
+            // Clean SMC Order Block Retest (post-Sweep + CHoCH) with Anti-Knife guard
+            const isBearKnife = currentATR > 0 && (liveCandle.open - currentPrice) > (currentATR * 1.4);
             const touchedDemand = !isBearKnife &&
-                                  ((closedCandle.low <= freshDemand.entryLimit && closedCandle.close > freshDemand.sl) ||
+                                  ((closedCandle.low <= freshDemand.entryLimit && closedCandle.low > freshDemand.sl) ||
                                    (liveCandle.low <= freshDemand.entryLimit && currentPrice > freshDemand.sl)) &&
                                   currentPrice > freshDemand.sl;
-            if (resolution === '15' && touchedDemand) {
-                this.armZoneTap(targetSymbol, freshDemand, currentPrice, currentATR);
-            }
-            const isArmed5m = resolution === '15' && this.armedZoneTaps.has(targetSymbol.toUpperCase());
-            setupStatus = 'WAITING_FOR_RETEST';
-            if (isArmed5m) {
-                setupStatusLabel = '🟠 ZONE TAPPED: WAITING 5M BULLISH CLOSE';
-                simpleExplanation = `${tfLabel} OPT9 Bullish zone tapped ($${freshDemand.entryLimit.toFixed(2)}). Anti-Hunt filter waiting for a 5M bullish candle to close before entering (${rrrLabel} RRR, sweep SL).`;
+            if (touchedDemand) {
+                setupStatus = 'READY_FOR_EXECUTION';
+                setupStatusLabel = '🟢 SMC SETUP READY: OB RETEST CONFIRMED';
+                simpleExplanation = `${tfLabel} SMC Bullish (SSL Sweep -> CHoCH -> OB). Price retested Order Block Entry ($${freshDemand.entryLimit.toFixed(2)}). ${rrrLabel} RRR (+1.15R BE) long ready.`;
             } else {
-                setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR PULLBACK';
-                simpleExplanation = `${tfLabel} OPT9 Bullish confluence (above 50/200 EMA & 4H aligned). Fresh Demand Entry at $${freshDemand.entryLimit.toFixed(2)} (SL: $${freshDemand.sl.toFixed(2)} | TP: $${freshDemand.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) above entry.`;
+                setupStatus = 'WAITING_FOR_RETEST';
+                setupStatusLabel = '🟡 SMC FORMING: WAITING OB RETEST';
+                simpleExplanation = `${tfLabel} SMC Bullish (Swept $${freshDemand.sweptLevel} -> CHoCH $${freshDemand.chochLevel}). Fresh Order Block Entry at $${freshDemand.entryLimit.toFixed(2)} (SL: $${freshDemand.sl.toFixed(2)} | TP: $${freshDemand.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) above OB.`;
             }
         } else if (isBearishTrend && freshSupply) {
             targetZone = freshSupply;
             distUsd = parseFloat(Math.abs(freshSupply.entryLimit - currentPrice).toFixed(4));
             distPct = parseFloat((((freshSupply.entryLimit - currentPrice) / currentPrice) * 100).toFixed(2));
 
-            // Institutional OPT9 Retest: arm zone tap when reached; require 5M Bearish candle close before executing
-            const isBullKnife = currentATR > 0 && (currentPrice - liveCandle.open) > (currentATR * 1.3);
+            // Clean SMC Order Block Retest (post-Sweep + CHoCH) with Anti-Knife guard
+            const isBullKnife = currentATR > 0 && (currentPrice - liveCandle.open) > (currentATR * 1.4);
             const touchedSupply = !isBullKnife &&
-                                  ((closedCandle.high >= freshSupply.entryLimit && closedCandle.close < freshSupply.sl) ||
+                                  ((closedCandle.high >= freshSupply.entryLimit && closedCandle.high < freshSupply.sl) ||
                                    (liveCandle.high >= freshSupply.entryLimit && currentPrice < freshSupply.sl)) &&
                                   currentPrice < freshSupply.sl;
-            if (resolution === '15' && touchedSupply) {
-                this.armZoneTap(targetSymbol, freshSupply, currentPrice, currentATR);
-            }
-            const isArmed5m = resolution === '15' && this.armedZoneTaps.has(targetSymbol.toUpperCase());
-            setupStatus = 'WAITING_FOR_RETEST';
-            if (isArmed5m) {
-                setupStatusLabel = '🟠 ZONE TAPPED: WAITING 5M BEARISH CLOSE';
-                simpleExplanation = `${tfLabel} OPT9 Bearish zone tapped ($${freshSupply.entryLimit.toFixed(2)}). Anti-Hunt filter waiting for a 5M bearish candle to close before entering (${rrrLabel} RRR, sweep SL).`;
+            if (touchedSupply) {
+                setupStatus = 'READY_FOR_EXECUTION';
+                setupStatusLabel = '🟢 SMC SETUP READY: OB RETEST CONFIRMED';
+                simpleExplanation = `${tfLabel} SMC Bearish (BSL Sweep -> CHoCH -> OB). Price retested Order Block Entry ($${freshSupply.entryLimit.toFixed(2)}). ${rrrLabel} RRR (+1.15R BE) short ready.`;
             } else {
-                setupStatusLabel = '🟡 SETUP FORMING: WAITING FOR RALLY';
-                simpleExplanation = `${tfLabel} OPT9 Bearish confluence (below 50/200 EMA & 4H aligned). Fresh Supply Entry at $${freshSupply.entryLimit.toFixed(2)} (SL: $${freshSupply.sl.toFixed(2)} | TP: $${freshSupply.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) below entry.`;
+                setupStatus = 'WAITING_FOR_RETEST';
+                setupStatusLabel = '🟡 SMC FORMING: WAITING OB RETEST';
+                simpleExplanation = `${tfLabel} SMC Bearish (Swept $${freshSupply.sweptLevel} -> CHoCH $${freshSupply.chochLevel}). Fresh Order Block Entry at $${freshSupply.entryLimit.toFixed(2)} (SL: $${freshSupply.sl.toFixed(2)} | TP: $${freshSupply.tp.toFixed(2)}). Price is ${distPct}% ($${distUsd}) below OB.`;
             }
         } else if (trend === 'NEUTRAL') {
             setupStatus = 'NO_DISPLACEMENT_ZONE';
             setupStatusLabel = '⚪ FILTERED: WAITING FOR MTF CONFLUENCE';
-            simpleExplanation = `${tfLabel} waiting for 50 EMA ($${currentEMA.toFixed(2)}), 200 EMA ($${currentEMA200.toFixed(2)}), and 4H Macro Trend alignment (${htTrend || 'SYNCING'}). Counter-trend trades blocked to protect win rate.`;
+            simpleExplanation = `${tfLabel} waiting for 50 EMA ($${currentEMA.toFixed(2)}) and 4H Macro Trend alignment (${htTrend || 'SYNCING'}). Counter-trend trades blocked.`;
         } else {
             setupStatus = 'NO_DISPLACEMENT_ZONE';
-            setupStatusLabel = '⚪ NO SETUP YET: CONSOLIDATING';
-            simpleExplanation = `${tfLabel} Trend is ${trend} (50/200 EMA aligned). Market consolidating without a fresh unmitigated >= 1.5x ATR institutional zone.`;
+            setupStatusLabel = '⚪ NO SMC SETUP YET: SCANNING SWEEPS';
+            simpleExplanation = `${tfLabel} Trend is ${trend}. Waiting for Liquidity Sweep -> Displacement CHoCH/BOS Order Block or Shark Sweep snap-back.`;
+        }
+
+        // Leg 2 Signal Check on Closed 15M Bar (SHARK_15M: 15M swing sweep + snap-back close)
+        let shark15mZone = null;
+        if (resolution === '15' && (strongTrend === 'BULLISH' || strongTrend === 'BEARISH') && closedIdx >= 25 && currentATR > 0) {
+            const rng = Math.max(closedCandle.high - closedCandle.low, 1e-9);
+            const uw = (closedCandle.high - Math.max(closedCandle.open, closedCandle.close)) / rng;
+            const lw = (Math.min(closedCandle.open, closedCandle.close) - closedCandle.low) / rng;
+            const body = Math.abs(closedCandle.close - closedCandle.open);
+            const rrrShark = isMetal ? 2.2 : 2.5;
+            const rrrSharkLbl = isMetal ? '1:2.2' : '1:2.5';
+
+            if (
+                strongTrend === 'BULLISH' &&
+                Number.isFinite(swingLow15) &&
+                closedCandle.low < swingLow15 &&
+                closedCandle.close > swingLow15 &&
+                (closedCandle.close > closedCandle.open || lw >= 0.42) &&
+                body <= currentATR * 1.4
+            ) {
+                const fill = parseFloat(closedCandle.close.toFixed(4));
+                const sl = parseFloat(Math.min(closedCandle.low - (currentATR * 0.50), fill * (1 - MIN_SL_PCT)).toFixed(4));
+                const risk = fill - sl;
+                const riskPct = (risk / fill) * 100;
+                if (risk > 0 && riskPct <= maxRiskPct) {
+                    const tradeClass = this.classifyTrade(riskPct, resolution);
+                    shark15mZone = {
+                        type: 'DEMAND',
+                        side: 'BUY',
+                        top: fill,
+                        bottom: parseFloat(closedCandle.low.toFixed(4)),
+                        entryLimit: fill,
+                        sl,
+                        tp: parseFloat((fill + risk * rrrShark).toFixed(4)),
+                        rrrNum: rrrShark,
+                        rrrLabel: rrrSharkLbl,
+                        rrr: `${rrrSharkLbl} (+1.15R BE)`,
+                        riskDist: parseFloat(risk.toFixed(4)),
+                        rewardDist: parseFloat((risk * rrrShark).toFixed(4)),
+                        riskPct: parseFloat(riskPct.toFixed(2)),
+                        tradeCategory: tradeClass.category,
+                        expectedDuration: tradeClass.duration,
+                        timeframe: '15M',
+                        time: closedCandle.time,
+                        createdIdx: closedIdx
+                    };
+                }
+            } else if (
+                strongTrend === 'BEARISH' &&
+                Number.isFinite(swingHigh15) &&
+                closedCandle.high > swingHigh15 &&
+                closedCandle.close < swingHigh15 &&
+                (closedCandle.close < closedCandle.open || uw >= 0.42) &&
+                body <= currentATR * 1.4
+            ) {
+                const fill = parseFloat(closedCandle.close.toFixed(4));
+                const sl = parseFloat(Math.max(closedCandle.high + (currentATR * 0.50), fill * (1 + MIN_SL_PCT)).toFixed(4));
+                const risk = sl - fill;
+                const riskPct = (risk / fill) * 100;
+                if (risk > 0 && riskPct <= maxRiskPct) {
+                    const tradeClass = this.classifyTrade(riskPct, resolution);
+                    shark15mZone = {
+                        type: 'SUPPLY',
+                        side: 'SELL',
+                        top: parseFloat(closedCandle.high.toFixed(4)),
+                        bottom: fill,
+                        entryLimit: fill,
+                        sl,
+                        tp: parseFloat((fill - risk * rrrShark).toFixed(4)),
+                        rrrNum: rrrShark,
+                        rrrLabel: rrrSharkLbl,
+                        rrr: `${rrrSharkLbl} (+1.15R BE)`,
+                        riskDist: parseFloat(risk.toFixed(4)),
+                        rewardDist: parseFloat((risk * rrrShark).toFixed(4)),
+                        riskPct: parseFloat(riskPct.toFixed(2)),
+                        tradeCategory: tradeClass.category,
+                        expectedDuration: tradeClass.duration,
+                        timeframe: '15M',
+                        time: closedCandle.time,
+                        createdIdx: closedIdx
+                    };
+                }
+            }
         }
 
         const isForex = isForexAnalysisSymbol(targetSymbol);
@@ -480,6 +651,8 @@ class StrategyScanner {
             atr14: parseFloat(currentATR.toFixed(4)),
             swingHigh15: Number.isFinite(swingHigh15) ? parseFloat(swingHigh15.toFixed(4)) : null,
             swingLow15: Number.isFinite(swingLow15) ? parseFloat(swingLow15.toFixed(4)) : null,
+            strongTrend,
+            shark15mZone,
             setupBuilt: targetZone !== null,
             setupStatus: setupStatus,
             setupStatusLabel: setupStatusLabel,
@@ -866,7 +1039,6 @@ class StrategyScanner {
             }
         }
         await this.checkSharkLiquiditySweeps().catch(() => {});
-        await this.checkArmed5mConfirmations().catch(() => {});
     }
 
     /**
@@ -1073,6 +1245,9 @@ class StrategyScanner {
             const lastSweepEval = this.last5mSweepEvaluated.get(sym) || 0;
             if (lastSweepEval >= expectedClosed5mStart) continue;
 
+            const sweepTrend = scalp.strongTrend || scalp.trend;
+            if (sweepTrend !== 'BULLISH' && sweepTrend !== 'BEARISH') continue;
+
             const lastComboAt = this.lastComboTradeAt.get(sym) || 0;
             if ((nowMs - lastComboAt) < (60 * 60 * 1000)) {
                 this.last5mSweepEvaluated.set(sym, expectedClosed5mStart);
@@ -1111,13 +1286,13 @@ class StrategyScanner {
                 const isBull5 = bar5.close > bar5.open;
                 const isBear5 = bar5.close < bar5.open;
 
-                const bullSweep = scalp.trend === 'BULLISH' &&
+                const bullSweep = sweepTrend === 'BULLISH' &&
                     bar5.low < keySwLow &&
                     bar5.close > keySwLow &&
                     (isBull5 || lowerWickPct >= 0.42) &&
                     body5 <= atr14 * 1.4;
 
-                const bearSweep = scalp.trend === 'BEARISH' &&
+                const bearSweep = sweepTrend === 'BEARISH' &&
                     bar5.high > keySwHigh &&
                     bar5.close < keySwHigh &&
                     (isBear5 || upperWickPct >= 0.42) &&
@@ -1247,7 +1422,18 @@ class StrategyScanner {
         }
 
         if (analysis.setupStatus === 'READY_FOR_EXECUTION' && analysis.targetZone) {
-            await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, '60S_CANDLE_SCAN');
+            await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, 'SMC_OB_RETEST');
+        } else if (
+            analysis.shark15mZone &&
+            analysis.candleTime &&
+            this.last15mSweepEvaluated.get(sym) !== analysis.candleTime &&
+            (Date.now() - (this.lastComboTradeAt.get(sym) || 0)) >= (60 * 60 * 1000)
+        ) {
+            this.last15mSweepEvaluated.set(sym, analysis.candleTime);
+            this.logMessage(
+                `🦈 [SHARK 15M LIQUIDITY SWEEP - ${sym}] ${analysis.shark15mZone.side} @ $${analysis.shark15mZone.entryLimit} (SL: $${analysis.shark15mZone.sl} | TP: $${analysis.shark15mZone.tp})`
+            );
+            await this.processReadySignal(sym, analysis.shark15mZone, analysis.shark15mZone.entryLimit, 'SHARK_SWEEP_15M');
         } else if (analysis.targetZone) {
             const dist = analysis.targetZone.distancePct;
             const isCloseToEntry = dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT;
@@ -1314,11 +1500,14 @@ class StrategyScanner {
         const prevExec = this.executedZones.get(zoneKey);
         const prevBaseExec = this.executedZones.get(baseZoneKey);
 
+        const lastComboAt = this.lastComboTradeAt.get(sym) || 0;
+
         // Strict concurrency & cooldown deduplication (prevents duplicate trades on rapid ticks)
         if (
             this.executingSymbols.has(sym) ||
             (prevExec && (nowMs - prevExec) < (12 * 60 * 60 * 1000)) ||
-            (prevBaseExec && (nowMs - prevBaseExec) < (12 * 60 * 60 * 1000))
+            (prevBaseExec && (nowMs - prevBaseExec) < (12 * 60 * 60 * 1000)) ||
+            (lastComboAt && (nowMs - lastComboAt) < (45 * 60 * 1000))
         ) {
             return;
         }
@@ -1326,6 +1515,7 @@ class StrategyScanner {
         this.executingSymbols.add(sym);
         this.executedZones.set(zoneKey, nowMs);
         this.executedZones.set(baseZoneKey, nowMs);
+        this.lastComboTradeAt.set(sym, nowMs);
 
         try {
             // FOREX OANDA ASSETS (XAUUSD & XAGUSD): Strictly ALERT-ONLY — NEVER auto-execute on Delta Exchange!
@@ -1591,7 +1781,7 @@ class StrategyScanner {
                                 is_rejected: !isExecuted,
                                 status: isExecuted ? 'EXECUTED' : 'REJECTED',
                                 reject_reason: rejectReason,
-                                order_type: `Market (${actualLev}x • ${triggerSource === 'SHARK_SWEEP_5M' ? 'Shark Sweep 5M' : triggerSource === 'M5_CONFIRMED_CLOSE' ? '5M Confirmed Close' : triggerSource === '60S_CANDLE_SCAN' ? 'Candle' : 'Real-Time WS'})`,
+                                order_type: `Market (${actualLev}x • ${triggerSource === 'SHARK_SWEEP_15M' ? 'Shark Sweep 15M' : triggerSource === 'SHARK_SWEEP_5M' ? 'Shark Sweep 5M' : triggerSource === 'SMC_OB_RETEST' ? 'SMC OB Retest' : triggerSource === 'M5_CONFIRMED_CLOSE' ? '5M Confirmed Close' : 'Real-Time WS'})`,
                                 order_id: finalOrderId || 'REJECTED',
                                 entry_time: new Date().toISOString()
                             });
@@ -1771,25 +1961,25 @@ class StrategyScanner {
 
         if (!this.isRunning || this.executingSymbols.has(sym)) return;
 
-        // Variant D + OPT9 Anti-Hunt: Arm 15M zone tap on WebSocket tick, wait for closed 5M directional candle before executing!
+        // MERGE_SMC_PLUS_SHARK: Execute clean post-Sweep/CHoCH SMC Order Block retest with Anti-Knife guard
         const execFrames = [cached.scalp15m].filter(Boolean);
         for (const tf of execFrames) {
             const z = tf.targetZone;
             if (tf.setupStatus === 'WAITING_FOR_RETEST' && z) {
                 const liveOpen = tf.liveCandleOpen ?? tf.candleClose ?? livePrice;
                 const liveAtr = tf.atr14 || 0;
-                const isBearKnife = liveAtr > 0 && (liveOpen - livePrice) > (liveAtr * 1.3);
-                const isBullKnife = liveAtr > 0 && (livePrice - liveOpen) > (liveAtr * 1.3);
+                const isBearKnife = liveAtr > 0 && (liveOpen - livePrice) > (liveAtr * 1.4);
+                const isBullKnife = liveAtr > 0 && (livePrice - liveOpen) > (liveAtr * 1.4);
 
-                // Anti-invalidation & Anti-Knife guard: arm zone tap and track wick extreme until 5M candle closes
                 const hitDemand = z.type === 'DEMAND' && z.entryLimit !== undefined && livePrice <= z.entryLimit && livePrice > z.sl && !isBearKnife;
                 const hitSupply = z.type === 'SUPPLY' && z.entryLimit !== undefined && livePrice >= z.entryLimit && livePrice < z.sl && !isBullKnife;
 
                 if (hitDemand || hitSupply) {
-                    this.armZoneTap(sym, z, livePrice, liveAtr);
-                    tf.setupStatusLabel = hitDemand
-                        ? '🟠 ZONE TAPPED: WAITING 5M BULLISH CLOSE'
-                        : '🟠 ZONE TAPPED: WAITING 5M BEARISH CLOSE';
+                    tf.setupStatus = 'READY_FOR_EXECUTION';
+                    tf.setupStatusLabel = '🟢 SMC SETUP READY: OB RETEST CONFIRMED';
+                    this.processReadySignal(sym, z, livePrice, 'SMC_OB_RETEST')
+                        .catch(e => console.error(`[Scanner WS Exec - ${sym}]`, e.message));
+                    return;
                 }
 
                 // Trigger Stage 2 Approaching alert for crypto only (Gold/Silver alert strictly at execution/entry tap)
@@ -2005,7 +2195,6 @@ class StrategyScanner {
         this.timer = setInterval(() => this.scanOnce(), this.intervalMs);
         this.m5CheckTimer = setInterval(() => {
             if (!this.isRunning) return;
-            if (this.armedZoneTaps.size > 0) this.checkArmed5mConfirmations().catch(() => {});
             this.checkSharkLiquiditySweeps().catch(() => {});
         }, 15000);
         this.forexTimer = setInterval(() => this.pollForexQuotes().catch(() => {}), 20000);
