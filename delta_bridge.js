@@ -143,6 +143,8 @@ async function ensureRuntimeConfigTable(pool) {
             environment TEXT NOT NULL DEFAULT 'live_india',
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        ALTER TABLE public.delta_runtime_config ENABLE ROW LEVEL SECURITY;
+        REVOKE ALL ON TABLE public.delta_runtime_config FROM anon, authenticated;
     `);
 }
 
@@ -609,7 +611,7 @@ function setDeltaProductLeverage(host, productId, leverage, config) {
     });
 }
 
-function fetchDeltaBalance(config) {
+function fetchDeltaBalanceOnce(config) {
     return new Promise((resolve) => {
         if (!config.delta.api_key || !config.delta.api_secret) {
             return resolve({ success: false, reason: 'MISSING_API_CREDENTIALS' });
@@ -648,10 +650,10 @@ function fetchDeltaBalance(config) {
                             raw: parsed.result
                         });
                     } else {
-                        resolve({ success: false, reason: 'NO_BALANCE_FOUND', response: parsed });
+                        resolve({ success: false, reason: 'NO_BALANCE_FOUND', http_status: res.statusCode, response: parsed });
                     }
                 } catch (err) {
-                    resolve({ success: false, reason: 'PARSE_ERROR', error: err.message });
+                    resolve({ success: false, reason: 'PARSE_ERROR', http_status: res.statusCode, error: err.message });
                 }
             });
         });
@@ -659,6 +661,24 @@ function fetchDeltaBalance(config) {
         req.on('error', (err) => resolve({ success: false, reason: 'NETWORK_ERROR', error: err.message }));
         req.end();
     });
+}
+
+async function fetchDeltaBalance(config) {
+    const first = await fetchDeltaBalanceOnce(config);
+    if (first.success) return first;
+    const errCode = String(first.response?.error?.code || first.reason || '').toLowerCase();
+    const isTransient = (
+        first.reason === 'NETWORK_ERROR' ||
+        first.reason === 'PARSE_ERROR' ||
+        (first.http_status && first.http_status >= 500) ||
+        errCode.includes('internal_server_error') ||
+        errCode.includes('service_unavailable') ||
+        errCode.includes('rate_limit') ||
+        errCode.includes('timeout')
+    );
+    if (!isTransient) return first;
+    await new Promise((r) => setTimeout(r, 600));
+    return fetchDeltaBalanceOnce(config);
 }
 
 function fetchDeltaPositions(config) {

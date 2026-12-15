@@ -1733,7 +1733,18 @@ class StrategyScanner {
 
                     // 1. Fail loudly if Delta API key or wallet balance check failed
                     if (!balRes.success) {
-                        const rejectReason = `API_KEY_ERROR: ${deltaBalErr} (Sync valid Delta API key in Web Vault)`;
+                        const errLower = String(deltaBalErr || '').toLowerCase();
+                        const isExchange5xx = (
+                            (balRes.http_status && balRes.http_status >= 500) ||
+                            errLower.includes('internal_server_error') ||
+                            errLower.includes('service_unavailable') ||
+                            errLower.includes('network_error') ||
+                            errLower.includes('parse_error') ||
+                            errLower.includes('timeout')
+                        );
+                        const rejectReason = isExchange5xx
+                            ? `EXCHANGE_SERVER_ERROR: ${deltaBalErr} (Temporary Delta India server hiccup — API key is valid)`
+                            : `API_KEY_ERROR: ${deltaBalErr} (Sync valid Delta API key in Web Vault)`;
                         this.logMessage(`❌ [REJECTED - ${acctLabel} - ${sym}] ${rejectReason}`);
                         this.recordExecutionAudit({
                             userId: acct.userId,
