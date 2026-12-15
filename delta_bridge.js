@@ -81,7 +81,8 @@ function loadConfig() {
             default_rrr: 3,
             capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 5.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
-            half_risk_shield: process.env.HALF_RISK_SHIELD === 'true'
+            half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',
+            dynamic_tp_extension: process.env.DYNAMIC_TP_EXTENSION === 'true'
         },
         whatsapp: {
             enabled: true,
@@ -836,11 +837,11 @@ async function cancelDeltaOrder(config, orderId, productId) {
     });
 }
 
-async function editDeltaStopLossOrder(config, { orderId, productId, stopPrice, limitPrice }) {
+async function editDeltaOrderPrice(config, { orderId, productId, stopPrice, limitPrice }) {
     if (!config.delta.api_key || !config.delta.api_secret) {
         return { success: false, error: 'MISSING_API_CREDENTIALS' };
     }
-    if (!orderId || !productId || !stopPrice) {
+    if (!orderId || !productId || (!stopPrice && !limitPrice)) {
         return { success: false, error: 'MISSING_PARAMETERS' };
     }
 
@@ -850,8 +851,10 @@ async function editDeltaStopLossOrder(config, { orderId, productId, stopPrice, l
         const payload = {
             id: Number(orderId),
             product_id: Number(productId),
-            stop_price: String(stopPrice),
         };
+        if (stopPrice && Number(stopPrice) > 0) {
+            payload.stop_price = String(stopPrice);
+        }
         if (limitPrice && Number(limitPrice) > 0) {
             payload.limit_price = String(limitPrice);
         }
@@ -2036,6 +2039,9 @@ function startServer() {
                     }
                     if (patch.halfRiskShieldEnabled !== undefined) {
                         fileConf.risk.half_risk_shield = Boolean(patch.halfRiskShieldEnabled);
+                    }
+                    if (patch.dynamicTpExtensionEnabled !== undefined) {
+                        fileConf.risk.dynamic_tp_extension = Boolean(patch.dynamicTpExtensionEnabled);
                     }
                     fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileConf, null, 2));
                     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -3911,7 +3917,8 @@ module.exports = {
     fetchDeltaPositions,
     fetchDeltaOrders,
     cancelDeltaOrder,
-    editDeltaStopLossOrder,
+    editDeltaStopLossOrder: editDeltaOrderPrice,
+    editDeltaTakeProfitOrder: editDeltaOrderPrice,
     calculateAdaptiveLeverage,
     loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,

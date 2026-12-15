@@ -22,6 +22,7 @@ const {
     fetchDeltaPositions,
     fetchDeltaOrders,
     editDeltaStopLossOrder,
+    editDeltaTakeProfitOrder,
     getProductId, 
     getContractMultiplier,
     maxExchangeLeverage,
@@ -79,7 +80,8 @@ class StrategyScanner {
         this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
         this.m5CheckTimer = null;
         this.trackedPositions = new Map(); // symbol -> array of active open positions for +1R breakeven lock
-        this.breakevenLocks = new Set(); // orderId lock while modifying SL to breakeven
+        this.breakevenLocks = new Set(); // orderId lock while modifying SL/TP
+        this.positionInitialOneR = new Map(); // `${userId}_${slOrderId}` -> immutable 1R price risk distance
         this.livePrices = new Map(); // symbol -> latest real-time WebSocket / COMEX price
         this.forexSpotPrices = new Map(); // symbol -> OANDA/Swissquote institutional spot quote reference
         this.executionAuditLogs = []; // in-memory history of EXECUTED + REJECTED auto-trade attempts
@@ -735,6 +737,9 @@ class StrategyScanner {
                   }))
                 : [{ userId: 'admin', role: 'ADMIN', config: loadConfig() }];
 
+            const liveConf = loadConfig();
+            const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
+            const maxTrackLockR = dynamicTpEnabled ? 4.75 : 1.65;
             const newMap = new Map();
 
             await Promise.all(
@@ -749,6 +754,7 @@ class StrategyScanner {
 
                     const positions = posRes.positions || [];
                     const orders = ordRes.orders || [];
+                    const seenAcctKeys = new Set();
 
                     for (const pos of positions) {
                         const sym = (pos.symbol || '').toUpperCase();
@@ -782,17 +788,30 @@ class StrategyScanner {
                         if (oldSl <= 0) continue;
 
                         const tpPrice = tpOrder ? parseFloat(tpOrder.stop_price || tpOrder.limit_price || 0) : 0;
-                        const oneR = tpPrice > 0
-                            ? Math.abs(tpPrice - pos.entryPrice) / (isGoldOrSilverAsset(sym) ? 2.5 : 2.8)
-                            : Math.abs(pos.entryPrice - oldSl);
-                        if (oneR <= 0) continue;
+                        const posKey = `${acct.userId}_${slOrder.id}`;
+                        seenAcctKeys.add(posKey);
+
+                        let oneR = this.positionInitialOneR.get(posKey);
+                        if (!oneR || oneR <= 0) {
+                            const baseRrr = isGoldOrSilverAsset(sym) ? 2.5 : 2.8;
+                            oneR = tpPrice > 0
+                                ? Math.abs(tpPrice - pos.entryPrice) / baseRrr
+                                : Math.abs(pos.entryPrice - oldSl);
+                            if (oneR > 0) {
+                                this.positionInitialOneR.set(posKey, oneR);
+                            }
+                        }
+                        if (!oneR || oneR <= 0) continue;
 
                         const isBuy = pos.side === 'BUY';
                         const currentLockR = isBuy
                             ? (oldSl - pos.entryPrice) / oneR
                             : (pos.entryPrice - oldSl) / oneR;
+                        const currentTpR = tpPrice > 0
+                            ? (isBuy ? (tpPrice - pos.entryPrice) / oneR : (pos.entryPrice - tpPrice) / oneR)
+                            : 0;
 
-                        if (currentLockR >= 1.65) continue;
+                        if (currentLockR >= maxTrackLockR) continue;
 
                         const list = newMap.get(sym) || [];
                         list.push({
@@ -800,7 +819,7 @@ class StrategyScanner {
                             userId: acct.userId,
                             role: acct.role,
                             accountConfig: acct.config,
-                            lockKey: `${acct.userId}_${slOrder.id}`,
+                            lockKey: posKey,
                             productId: Number(slOrder.product_id),
                             side: pos.side,
                             entryPrice: pos.entryPrice,
@@ -810,9 +829,21 @@ class StrategyScanner {
                             currentSl: oldSl,
                             currentLockR,
                             oneR,
-                            tpPrice: tpPrice || null
+                            tpPrice: tpPrice || null,
+                            tpOrderId: tpOrder && tpOrder.id ? Number(tpOrder.id) : null,
+                            tpProductId: tpOrder && tpOrder.product_id ? Number(tpOrder.product_id) : Number(slOrder.product_id),
+                            tpHasStopPrice: Boolean(tpOrder && tpOrder.stop_price && parseFloat(tpOrder.stop_price) > 0),
+                            tpLimitPrice: tpOrder && tpOrder.limit_price ? parseFloat(tpOrder.limit_price) : null,
+                            currentTpR
                         });
                         newMap.set(sym, list);
+                    }
+
+                    const acctPrefix = `${acct.userId}_`;
+                    for (const cachedKey of this.positionInitialOneR.keys()) {
+                        if (cachedKey.startsWith(acctPrefix) && !seenAcctKeys.has(cachedKey)) {
+                            this.positionInitialOneR.delete(cachedKey);
+                        }
                     }
                 })
             );
@@ -845,6 +876,7 @@ class StrategyScanner {
         const config = loadConfig();
         const multiStepEnabled = config.risk?.multi_step_trailing !== false;
         const halfShieldEnabled = config.risk?.half_risk_shield === true;
+        const dynamicTpEnabled = config.risk?.dynamic_tp_extension === true;
 
         for (const item of list) {
             const lockKey = item.lockKey || String(item.slOrderId);
@@ -857,7 +889,23 @@ class StrategyScanner {
 
             let targetStep = null;
 
-            if (multiStepEnabled) {
+            if (dynamicTpEnabled) {
+                if (liveR >= 5.8 && (item.currentLockR < 4.75 || (item.tpOrderId && item.currentTpR < 9.4))) {
+                    targetStep = { triggerR: 5.8, lockR: 4.8, tpR: 9.5, tag: 'DYN_STEP5_9_5R', label: '+5.80R Breakout -> TP 9.5R & SL +4.8R' };
+                } else if (liveR >= 4.2 && (item.currentLockR < 3.35 || (item.tpOrderId && item.currentTpR < 6.4))) {
+                    targetStep = { triggerR: 4.2, lockR: 3.4, tpR: 6.5, tag: 'DYN_STEP4_6_5R', label: '+4.20R Hit -> TP 6.5R & SL +3.4R' };
+                } else if (liveR >= 3.0 && (item.currentLockR < 2.25 || (item.tpOrderId && item.currentTpR < 4.7))) {
+                    targetStep = { triggerR: 3.0, lockR: 2.3, tpR: 4.8, tag: 'DYN_STEP3_4_8R', label: '+3.00R Hit -> TP 4.8R & SL +2.3R' };
+                } else if (liveR >= 1.85 && (item.currentLockR < 1.15 || (item.tpOrderId && item.currentTpR < 3.3))) {
+                    targetStep = { triggerR: 1.85, lockR: 1.2, tpR: 3.4, tag: 'DYN_STEP2_3_4R', label: '+1.85R Hit -> TP 3.4R & SL +1.2R' };
+                } else if (multiStepEnabled && liveR >= 1.15 && item.currentLockR < 0.05) {
+                    targetStep = { triggerR: 1.15, lockR: 0.1, tpR: null, tag: 'STAGE1_BE_0_1R', label: '+1.15R Hit -> +0.1R Risk-Free' };
+                } else if (!multiStepEnabled && liveR >= 1.0 && item.currentLockR < 0.05) {
+                    targetStep = { triggerR: 1.0, lockR: 0.1, tpR: null, tag: 'CLASSIC_BE_0_1R', label: '+1.0R Hit -> +0.1R Risk-Free' };
+                } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
+                    targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
+                }
+            } else if (multiStepEnabled) {
                 if (liveR >= 2.4 && item.currentLockR < 1.65) {
                     targetStep = { triggerR: 2.4, lockR: 1.7, tag: 'STAGE3_1_7R', label: '+2.40R Hit -> +1.7R Profit Locked' };
                 } else if (liveR >= 1.9 && item.currentLockR < 0.95) {
@@ -883,44 +931,82 @@ class StrategyScanner {
                 ? item.entryPrice + (item.oneR * targetStep.lockR)
                 : item.entryPrice - (item.oneR * targetStep.lockR);
             const newSl = parseFloat(newSlRaw.toFixed(decimals));
+            const needsSlUpdate = (item.currentLockR < targetStep.lockR - 0.05) && (isBuy ? newSl > item.currentSl : newSl < item.currentSl);
 
-            // Safety check: NEVER widen/worsen an existing Stop-Loss
-            const improvesSl = isBuy ? newSl > item.currentSl : newSl < item.currentSl;
-            if (!improvesSl) {
+            const needsTpExtend = Boolean(
+                dynamicTpEnabled &&
+                targetStep.tpR &&
+                item.tpOrderId &&
+                item.currentTpR < (targetStep.tpR - 0.08)
+            );
+
+            if (!needsSlUpdate && !needsTpExtend) {
                 item.currentLockR = Math.max(item.currentLockR, targetStep.lockR);
                 continue;
             }
 
             this.breakevenLocks.add(lockKey);
             try {
-                const res = await editDeltaStopLossOrder(item.accountConfig || config, {
-                    orderId: item.slOrderId,
-                    productId: item.productId,
-                    stopPrice: newSl,
-                    limitPrice: item.slLimitPrice ? newSl : null
-                });
-
-                if (res.success) {
-                    const prevSl = item.currentSl;
-                    item.currentSl = newSl;
-                    item.currentLockR = targetStep.lockR;
-                    this.logMessage(`🛡️ [SL TRAIL LOCK - ${item.role || 'ADMIN'} - ${sym}] ${targetStep.label} (Live $${livePrice})! Moved SL #${item.slOrderId} from $${prevSl} -> $${newSl}.`);
-                    if (!item.role || item.role === 'ADMIN') {
-                        sendWhatsAppBreakevenAlert({
-                            symbol: sym,
-                            side: item.side,
-                            orderId: item.slOrderId,
-                            entryPrice: item.entryPrice,
-                            oldSl: prevSl,
-                            newSl,
-                            tp: item.tpPrice,
-                            lockTag: targetStep.tag,
-                            lockLabel: targetStep.label,
-                            lockR: targetStep.lockR
-                        }).catch(() => {});
+                // 1. Push Take-Profit further out first so price doesn't clip old ceiling during strong impulse
+                if (needsTpExtend) {
+                    const newTpRaw = isBuy
+                        ? item.entryPrice + (item.oneR * targetStep.tpR)
+                        : item.entryPrice - (item.oneR * targetStep.tpR);
+                    const newTp = parseFloat(newTpRaw.toFixed(decimals));
+                    const improvesTp = !item.tpPrice || (isBuy ? newTp > item.tpPrice : newTp < item.tpPrice);
+                    if (improvesTp) {
+                        const tpRes = await editDeltaTakeProfitOrder(item.accountConfig || config, {
+                            orderId: item.tpOrderId,
+                            productId: item.tpProductId || item.productId,
+                            stopPrice: (item.tpHasStopPrice || !item.tpLimitPrice) ? newTp : null,
+                            limitPrice: item.tpLimitPrice ? newTp : null
+                        });
+                        if (tpRes.success) {
+                            const prevTp = item.tpPrice;
+                            item.tpPrice = newTp;
+                            item.currentTpR = targetStep.tpR;
+                            this.logMessage(`🚀 [DYN TP STEP-UP - ${item.role || 'ADMIN'} - ${sym}] ${targetStep.label} (Live $${livePrice})! Extended TP #${item.tpOrderId} from $${prevTp} -> $${newTp} (+${targetStep.tpR}R).`);
+                        } else {
+                            this.logMessage(`⚠️ [DYN TP EDIT SKIPPED - ${item.role || 'ADMIN'} - ${sym}] Delta TP edit failed: ${tpRes.error}`);
+                        }
+                    } else {
+                        item.currentTpR = Math.max(item.currentTpR, targetStep.tpR);
                     }
-                } else {
-                    this.logMessage(`⚠️ [SL TRAIL EDIT SKIPPED - ${item.role || 'ADMIN'} - ${sym}] Delta SL edit failed: ${res.error}`);
+                }
+
+                // 2. Simultaneously lock trailing Stop-Loss profit
+                if (needsSlUpdate) {
+                    const res = await editDeltaStopLossOrder(item.accountConfig || config, {
+                        orderId: item.slOrderId,
+                        productId: item.productId,
+                        stopPrice: newSl,
+                        limitPrice: item.slLimitPrice ? newSl : null
+                    });
+
+                    if (res.success) {
+                        const prevSl = item.currentSl;
+                        item.currentSl = newSl;
+                        item.currentLockR = targetStep.lockR;
+                        this.logMessage(`🛡️ [SL TRAIL LOCK - ${item.role || 'ADMIN'} - ${sym}] ${targetStep.label} (Live $${livePrice})! Moved SL #${item.slOrderId} from $${prevSl} -> $${newSl}.`);
+                        if (!item.role || item.role === 'ADMIN') {
+                            sendWhatsAppBreakevenAlert({
+                                symbol: sym,
+                                side: item.side,
+                                orderId: item.slOrderId,
+                                entryPrice: item.entryPrice,
+                                oldSl: prevSl,
+                                newSl,
+                                tp: item.tpPrice,
+                                lockTag: targetStep.tag,
+                                lockLabel: targetStep.label,
+                                lockR: targetStep.lockR
+                            }).catch(() => {});
+                        }
+                    } else {
+                        this.logMessage(`⚠️ [SL TRAIL EDIT SKIPPED - ${item.role || 'ADMIN'} - ${sym}] Delta SL edit failed: ${res.error}`);
+                    }
+                } else if (!isBuy ? newSl >= item.currentSl : newSl <= item.currentSl) {
+                    item.currentLockR = Math.max(item.currentLockR, targetStep.lockR);
                 }
             } finally {
                 this.breakevenLocks.delete(lockKey);
@@ -2169,7 +2255,8 @@ class StrategyScanner {
                 capitalRiskPercent: Number(liveConf.risk?.capital_risk_percent || 5.0),
                 maxLeverage: Number(liveConf.risk?.max_leverage_cap || 50),
                 multiStepTrailingEnabled: liveConf.risk?.multi_step_trailing !== false,
-                halfRiskShieldEnabled: liveConf.risk?.half_risk_shield === true
+                halfRiskShieldEnabled: liveConf.risk?.half_risk_shield === true,
+                dynamicTpExtensionEnabled: liveConf.risk?.dynamic_tp_extension === true
             },
             livePrices: livePricesObj,
             forexSpotPrices: forexSpotPricesObj,
