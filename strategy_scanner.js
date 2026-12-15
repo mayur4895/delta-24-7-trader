@@ -82,6 +82,7 @@ class StrategyScanner {
         this.trackedPositions = new Map(); // symbol -> array of active open positions for +1R breakeven lock
         this.breakevenLocks = new Set(); // orderId lock while modifying SL/TP
         this.positionInitialOneR = new Map(); // `${userId}_${slOrderId}` -> immutable 1R price risk distance
+        this.positionInitialTpR = new Map(); // `${userId}_${slOrderId}` -> immutable initial TP multiple (e.g. 2.5 / 2.8)
         this.livePrices = new Map(); // symbol -> latest real-time WebSocket / COMEX price
         this.forexSpotPrices = new Map(); // symbol -> OANDA/Swissquote institutional spot quote reference
         this.executionAuditLogs = []; // in-memory history of EXECUTED + REJECTED auto-trade attempts
@@ -739,7 +740,7 @@ class StrategyScanner {
 
             const liveConf = loadConfig();
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
-            const maxTrackLockR = dynamicTpEnabled ? 4.75 : 1.65;
+            const maxTrackLockR = dynamicTpEnabled ? 4.55 : 1.65;
             const newMap = new Map();
 
             await Promise.all(
@@ -810,6 +811,11 @@ class StrategyScanner {
                         const currentTpR = tpPrice > 0
                             ? (isBuy ? (tpPrice - pos.entryPrice) / oneR : (pos.entryPrice - tpPrice) / oneR)
                             : 0;
+                        let initialTpR = this.positionInitialTpR.get(posKey);
+                        if ((!initialTpR || initialTpR <= 0) && currentTpR > 0) {
+                            initialTpR = currentTpR;
+                            this.positionInitialTpR.set(posKey, initialTpR);
+                        }
 
                         if (currentLockR >= maxTrackLockR) continue;
 
@@ -834,7 +840,8 @@ class StrategyScanner {
                             tpProductId: tpOrder && tpOrder.product_id ? Number(tpOrder.product_id) : Number(slOrder.product_id),
                             tpHasStopPrice: Boolean(tpOrder && tpOrder.stop_price && parseFloat(tpOrder.stop_price) > 0),
                             tpLimitPrice: tpOrder && tpOrder.limit_price ? parseFloat(tpOrder.limit_price) : null,
-                            currentTpR
+                            currentTpR,
+                            initialTpR: initialTpR || currentTpR
                         });
                         newMap.set(sym, list);
                     }
@@ -843,6 +850,7 @@ class StrategyScanner {
                     for (const cachedKey of this.positionInitialOneR.keys()) {
                         if (cachedKey.startsWith(acctPrefix) && !seenAcctKeys.has(cachedKey)) {
                             this.positionInitialOneR.delete(cachedKey);
+                            this.positionInitialTpR.delete(cachedKey);
                         }
                     }
                 })
@@ -890,14 +898,24 @@ class StrategyScanner {
             let targetStep = null;
 
             if (dynamicTpEnabled) {
-                if (liveR >= 5.8 && (item.currentLockR < 4.75 || (item.tpOrderId && item.currentTpR < 9.4))) {
-                    targetStep = { triggerR: 5.8, lockR: 4.8, tpR: 9.5, tag: 'DYN_STEP5_9_5R', label: '+5.80R Breakout -> TP 9.5R & SL +4.8R' };
-                } else if (liveR >= 4.2 && (item.currentLockR < 3.35 || (item.tpOrderId && item.currentTpR < 6.4))) {
-                    targetStep = { triggerR: 4.2, lockR: 3.4, tpR: 6.5, tag: 'DYN_STEP4_6_5R', label: '+4.20R Hit -> TP 6.5R & SL +3.4R' };
-                } else if (liveR >= 3.0 && (item.currentLockR < 2.25 || (item.tpOrderId && item.currentTpR < 4.7))) {
-                    targetStep = { triggerR: 3.0, lockR: 2.3, tpR: 4.8, tag: 'DYN_STEP3_4_8R', label: '+3.00R Hit -> TP 4.8R & SL +2.3R' };
-                } else if (liveR >= 1.85 && (item.currentLockR < 1.15 || (item.tpOrderId && item.currentTpR < 3.3))) {
-                    targetStep = { triggerR: 1.85, lockR: 1.2, tpR: 3.4, tag: 'DYN_STEP2_3_4R', label: '+1.85R Hit -> TP 3.4R & SL +1.2R' };
+                // Option A (Just-Before-TP Extension):
+                // Keeps +0.1R BE & +1.0R lock below original TP, then waits until 0.15R before original TP
+                // to snap SL right behind TP (-0.30R) while stepping TP out: 3.4R/3.6R -> 4.8R -> 6.5R -> 8.5R.
+                const baseTpR = item.initialTpR > 1.5 ? item.initialTpR : 2.5;
+                const preTrigger = parseFloat(Math.max(2.05, baseTpR - 0.15).toFixed(2));
+                const preLock = parseFloat(Math.max(1.90, baseTpR - 0.30).toFixed(2));
+                const firstExtTpR = parseFloat(Math.max(3.3, baseTpR + 0.8).toFixed(1));
+
+                if (liveR >= 5.5 && (item.currentLockR < 4.55 || (item.tpOrderId && item.currentTpR < 8.4))) {
+                    targetStep = { triggerR: 5.5, lockR: 4.6, tpR: 8.5, tag: 'DYN_STEP5_8_5R', label: '+5.50R Breakout -> TP 8.5R & SL +4.6R' };
+                } else if (liveR >= 4.2 && (item.currentLockR < 3.45 || (item.tpOrderId && item.currentTpR < 6.4))) {
+                    targetStep = { triggerR: 4.2, lockR: 3.5, tpR: 6.5, tag: 'DYN_STEP4_6_5R', label: '+4.20R Hit -> TP 6.5R & SL +3.5R' };
+                } else if (liveR >= 3.2 && (item.currentLockR < 2.80 || (item.tpOrderId && item.currentTpR < 4.7))) {
+                    targetStep = { triggerR: 3.2, lockR: 2.85, tpR: 4.8, tag: 'DYN_STEP3_4_8R', label: '+3.20R Hit -> TP 4.8R & SL +2.85R' };
+                } else if (liveR >= preTrigger && (item.currentLockR < (preLock - 0.05) || (item.tpOrderId && item.currentTpR < (firstExtTpR - 0.1)))) {
+                    targetStep = { triggerR: preTrigger, lockR: preLock, tpR: firstExtTpR, tag: 'DYN_STEP2_PRE_TP', label: `+${preTrigger}R Near-TP -> TP ${firstExtTpR}R & SL +${preLock}R` };
+                } else if (multiStepEnabled && liveR >= 1.9 && item.currentLockR < 0.95) {
+                    targetStep = { triggerR: 1.9, lockR: 1.0, tpR: null, tag: 'STAGE2_1_0R', label: '+1.90R Hit -> +1.0R Profit Locked' };
                 } else if (multiStepEnabled && liveR >= 1.15 && item.currentLockR < 0.05) {
                     targetStep = { triggerR: 1.15, lockR: 0.1, tpR: null, tag: 'STAGE1_BE_0_1R', label: '+1.15R Hit -> +0.1R Risk-Free' };
                 } else if (!multiStepEnabled && liveR >= 1.0 && item.currentLockR < 0.05) {
