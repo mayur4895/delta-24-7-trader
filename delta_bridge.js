@@ -38,6 +38,15 @@ const CONFIG_FILE = path.join(__dirname, 'config.json');
 let activeScanner = null;
 let runtimeDeltaOverride = null; // Synced Admin API credentials persisted in Postgres across Render restarts
 let runtimeTrader2Override = null; // Synced Trader #2 API credentials persisted in Postgres across Render restarts
+let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persisted in Postgres across Render restarts
+
+function normalizeStrategyId(raw) {
+    const clean = String(raw || '').trim().toUpperCase();
+    if (clean === 'ICT_AMD_VP_CROWD' || clean === 'ICT_AMD_VP' || clean === 'AMD_VP') {
+        return 'ICT_AMD_VP_CROWD';
+    }
+    return 'MERGE_SMC_PLUS_SHARK';
+}
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
 // Default Master Admin: Kmsl@1234
@@ -79,6 +88,7 @@ function loadConfig() {
         risk: {
             max_daily_trades: 'unlimited',
             default_rrr: 3,
+            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'MERGE_SMC_PLUS_SHARK'),
             capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 5.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
             half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',
@@ -131,6 +141,11 @@ function loadConfig() {
         }
     }
 
+    if (runtimePolicyOverride && typeof runtimePolicyOverride === 'object') {
+        conf.risk = { ...conf.risk, ...runtimePolicyOverride };
+    }
+    conf.risk.active_strategy = normalizeStrategyId(conf.risk?.active_strategy);
+
     return conf;
 }
 
@@ -170,9 +185,22 @@ async function loadRuntimeDeltaKeysFromDb() {
         await ensureRuntimeConfigTable(pool);
         const res = await pool.query(
             'SELECT id, api_key, api_secret, environment FROM public.delta_runtime_config WHERE id = ANY($1)',
-            [['default', 'trader2']]
+            [['default', 'trader2', 'scanner_policy']]
         );
         for (const row of res.rows) {
+            if (row.id === 'scanner_policy' && row.api_secret) {
+                try {
+                    const parsedPolicy = JSON.parse(row.api_secret);
+                    if (parsedPolicy && typeof parsedPolicy === 'object') {
+                        runtimePolicyOverride = {
+                            ...parsedPolicy,
+                            active_strategy: normalizeStrategyId(parsedPolicy.active_strategy || row.api_key)
+                        };
+                        console.log(`[Delta Bridge] Loaded persistent Strategy & Risk Policy (${runtimePolicyOverride.active_strategy}) from Postgres.`);
+                    }
+                } catch (_) {}
+                continue;
+            }
             if (!row.api_key || !row.api_secret) continue;
             if (row.id === 'default') {
                 runtimeDeltaOverride = {
@@ -2043,11 +2071,12 @@ function startServer() {
             }
             let body = '';
             req.on('data', chunk => body += chunk);
-            req.on('end', () => {
+            req.on('end', async () => {
                 try {
                     const patch = JSON.parse(body || '{}');
                     const fileConf = fs.existsSync(CONFIG_FILE) ? JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8')) : {};
-                    fileConf.risk = fileConf.risk || {};
+                    const prevStrategy = normalizeStrategyId(runtimePolicyOverride?.active_strategy || fileConf.risk?.active_strategy);
+                    fileConf.risk = { ...(runtimePolicyOverride || {}), ...(fileConf.risk || {}) };
                     if (patch.capitalRiskPercent !== undefined) {
                         fileConf.risk.capital_risk_percent = Number(patch.capitalRiskPercent) || 5.0;
                     }
@@ -2063,7 +2092,37 @@ function startServer() {
                     if (patch.dynamicTpExtensionEnabled !== undefined) {
                         fileConf.risk.dynamic_tp_extension = Boolean(patch.dynamicTpExtensionEnabled);
                     }
-                    fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileConf, null, 2));
+                    if (patch.activeStrategy !== undefined) {
+                        fileConf.risk.active_strategy = normalizeStrategyId(patch.activeStrategy);
+                    } else {
+                        fileConf.risk.active_strategy = normalizeStrategyId(fileConf.risk.active_strategy);
+                    }
+                    runtimePolicyOverride = { ...fileConf.risk };
+                    try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileConf, null, 2)); } catch (_) {}
+
+                    const pool = getPool();
+                    if (pool) {
+                        try {
+                            await ensureRuntimeConfigTable(pool);
+                            await pool.query(
+                                `INSERT INTO public.delta_runtime_config (id, api_key, api_secret, environment, updated_at)
+                                 VALUES ('scanner_policy', $1, $2, 'policy', NOW())
+                                 ON CONFLICT (id) DO UPDATE SET api_key = EXCLUDED.api_key, api_secret = EXCLUDED.api_secret, environment = EXCLUDED.environment, updated_at = NOW()`,
+                                [fileConf.risk.active_strategy, JSON.stringify(fileConf.risk)]
+                            );
+                        } catch (dbErr) {
+                            console.warn('[Delta Bridge] Failed persisting scanner_policy to Postgres:', dbErr.message);
+                        }
+                    }
+
+                    if (
+                        activeScanner &&
+                        typeof activeScanner.onStrategyChanged === 'function' &&
+                        fileConf.risk.active_strategy !== prevStrategy
+                    ) {
+                        activeScanner.onStrategyChanged(fileConf.risk.active_strategy);
+                    }
+
                     res.writeHead(200, { 'Content-Type': 'application/json' });
                     return res.end(JSON.stringify({ success: true, risk: fileConf.risk }));
                 } catch (e) {
@@ -3942,7 +4001,8 @@ module.exports = {
     calculateAdaptiveLeverage,
     loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
-    getRecentExecutionAuditFromDb
+    getRecentExecutionAuditFromDb,
+    normalizeStrategyId
 };
 
 if (require.main === module) {
