@@ -739,8 +739,12 @@ class StrategyScanner {
                 : [{ userId: 'admin', role: 'ADMIN', config: loadConfig() }];
 
             const liveConf = loadConfig();
+            const multiStepEnabled = liveConf.risk?.multi_step_trailing !== false;
+            const halfShieldEnabled = liveConf.risk?.half_risk_shield === true;
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
-            const maxTrackLockR = dynamicTpEnabled ? 4.55 : 1.65;
+            const maxTrackLockR = dynamicTpEnabled
+                ? 4.55
+                : (multiStepEnabled ? 1.65 : (halfShieldEnabled ? -0.45 : -999));
             const newMap = new Map();
 
             await Promise.all(
@@ -791,20 +795,28 @@ class StrategyScanner {
                         const tpPrice = tpOrder ? parseFloat(tpOrder.stop_price || tpOrder.limit_price || 0) : 0;
                         const posKey = `${acct.userId}_${slOrder.id}`;
                         seenAcctKeys.add(posKey);
+                        const isBuy = pos.side === 'BUY';
 
                         let oneR = this.positionInitialOneR.get(posKey);
                         if (!oneR || oneR <= 0) {
-                            const baseRrr = isGoldOrSilverAsset(sym) ? 2.5 : 2.8;
-                            oneR = tpPrice > 0
-                                ? Math.abs(tpPrice - pos.entryPrice) / baseRrr
-                                : Math.abs(pos.entryPrice - oldSl);
+                            const slDist = Math.abs(pos.entryPrice - oldSl);
+                            const tpDist = tpPrice > 0 ? Math.abs(tpPrice - pos.entryPrice) : 0;
+                            const slIsLossSide = isBuy ? oldSl < pos.entryPrice : oldSl > pos.entryPrice;
+                            const baseRrr = isGoldOrSilverAsset(sym) ? 2.2 : 2.5;
+                            // Always use actual Entry->SL distance when SL is still on the loss side (unless SL was already halved/buffered below ~0.35R before a restart).
+                            if (slIsLossSide && slDist > 0 && (tpDist <= 0 || (tpDist / slDist) <= 3.5)) {
+                                oneR = slDist;
+                            } else if (tpDist > 0) {
+                                oneR = tpDist / baseRrr;
+                            } else {
+                                oneR = slDist;
+                            }
                             if (oneR > 0) {
                                 this.positionInitialOneR.set(posKey, oneR);
                             }
                         }
                         if (!oneR || oneR <= 0) continue;
 
-                        const isBuy = pos.side === 'BUY';
                         const currentLockR = isBuy
                             ? (oldSl - pos.entryPrice) / oneR
                             : (pos.entryPrice - oldSl) / oneR;
@@ -898,9 +910,9 @@ class StrategyScanner {
             let targetStep = null;
 
             if (dynamicTpEnabled) {
-                // Option A (Just-Before-TP Extension):
-                // Keeps +0.1R BE & +1.0R lock below original TP, then waits until 0.15R before original TP
-                // to snap SL right behind TP (-0.30R) while stepping TP out: 3.4R/3.6R -> 4.8R -> 6.5R -> 8.5R.
+                // Option A (Just-Before-TP Extension) + Wick-Buffer Protection:
+                // Below original TP: +1.25R -> -0.15R buffer, +1.55R -> +0.20R BE, +1.95R -> +1.05R (when Multi-Step ON).
+                // Waits until 0.15R before original TP to snap SL right behind TP (-0.30R) while stepping TP out.
                 const baseTpR = item.initialTpR > 1.5 ? item.initialTpR : 2.5;
                 const preTrigger = parseFloat(Math.max(2.05, baseTpR - 0.15).toFixed(2));
                 const preLock = parseFloat(Math.max(1.90, baseTpR - 0.30).toFixed(2));
@@ -914,30 +926,30 @@ class StrategyScanner {
                     targetStep = { triggerR: 3.2, lockR: 2.85, tpR: 4.8, tag: 'DYN_STEP3_4_8R', label: '+3.20R Hit -> TP 4.8R & SL +2.85R' };
                 } else if (liveR >= preTrigger && (item.currentLockR < (preLock - 0.05) || (item.tpOrderId && item.currentTpR < (firstExtTpR - 0.1)))) {
                     targetStep = { triggerR: preTrigger, lockR: preLock, tpR: firstExtTpR, tag: 'DYN_STEP2_PRE_TP', label: `+${preTrigger}R Near-TP -> TP ${firstExtTpR}R & SL +${preLock}R` };
-                } else if (multiStepEnabled && liveR >= 1.9 && item.currentLockR < 0.95) {
-                    targetStep = { triggerR: 1.9, lockR: 1.0, tpR: null, tag: 'STAGE2_1_0R', label: '+1.90R Hit -> +1.0R Profit Locked' };
-                } else if (multiStepEnabled && liveR >= 1.15 && item.currentLockR < 0.05) {
-                    targetStep = { triggerR: 1.15, lockR: 0.1, tpR: null, tag: 'STAGE1_BE_0_1R', label: '+1.15R Hit -> +0.1R Risk-Free' };
-                } else if (!multiStepEnabled && liveR >= 1.0 && item.currentLockR < 0.05) {
-                    targetStep = { triggerR: 1.0, lockR: 0.1, tpR: null, tag: 'CLASSIC_BE_0_1R', label: '+1.0R Hit -> +0.1R Risk-Free' };
+                } else if (multiStepEnabled && liveR >= 1.95 && item.currentLockR < 1.00) {
+                    targetStep = { triggerR: 1.95, lockR: 1.05, tpR: null, tag: 'STAGE3_1_05R', label: '+1.95R Hit -> +1.05R Profit Locked' };
+                } else if (multiStepEnabled && liveR >= 1.55 && item.currentLockR < 0.15) {
+                    targetStep = { triggerR: 1.55, lockR: 0.20, tpR: null, tag: 'STAGE2_BE_0_2R', label: '+1.55R Hit -> +0.20R Risk-Free BE' };
+                } else if (multiStepEnabled && liveR >= 1.25 && item.currentLockR < -0.20) {
+                    targetStep = { triggerR: 1.25, lockR: -0.15, tpR: null, tag: 'STAGE1_WICK_BUF', label: '+1.25R Hit -> -0.15R Wick-Buffer Lock' };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
             } else if (multiStepEnabled) {
                 if (liveR >= 2.4 && item.currentLockR < 1.65) {
-                    targetStep = { triggerR: 2.4, lockR: 1.7, tag: 'STAGE3_1_7R', label: '+2.40R Hit -> +1.7R Profit Locked' };
-                } else if (liveR >= 1.9 && item.currentLockR < 0.95) {
-                    targetStep = { triggerR: 1.9, lockR: 1.0, tag: 'STAGE2_1_0R', label: '+1.90R Hit -> +1.0R Profit Locked' };
-                } else if (liveR >= 1.15 && item.currentLockR < 0.05) {
-                    targetStep = { triggerR: 1.15, lockR: 0.1, tag: 'STAGE1_BE_0_1R', label: '+1.15R Hit -> +0.1R Risk-Free' };
+                    targetStep = { triggerR: 2.4, lockR: 1.7, tag: 'STAGE4_1_7R', label: '+2.40R Hit -> +1.7R Profit Locked' };
+                } else if (liveR >= 1.95 && item.currentLockR < 1.00) {
+                    targetStep = { triggerR: 1.95, lockR: 1.05, tag: 'STAGE3_1_05R', label: '+1.95R Hit -> +1.05R Profit Locked' };
+                } else if (liveR >= 1.55 && item.currentLockR < 0.15) {
+                    targetStep = { triggerR: 1.55, lockR: 0.20, tag: 'STAGE2_BE_0_2R', label: '+1.55R Hit -> +0.20R Risk-Free BE' };
+                } else if (liveR >= 1.25 && item.currentLockR < -0.20) {
+                    targetStep = { triggerR: 1.25, lockR: -0.15, tag: 'STAGE1_WICK_BUF', label: '+1.25R Hit -> -0.15R Wick-Buffer Lock' };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
             } else {
-                // Classic single-step +1.0R -> +0.1R Breakeven (plus optional Half-Risk Shield)
-                if (liveR >= 1.0 && item.currentLockR < 0.05) {
-                    targetStep = { triggerR: 1.0, lockR: 0.1, tag: 'CLASSIC_BE_0_1R', label: '+1.0R Hit -> +0.1R Risk-Free' };
-                } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
+                // Multi-Step Trailing OFF: Keep fixed initial SL (-1R) without forcing early +1R breakeven (only optional Half-Risk Shield).
+                if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
             }
