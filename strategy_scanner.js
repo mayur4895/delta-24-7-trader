@@ -1966,8 +1966,8 @@ class StrategyScanner {
             const zoneKey = `${activeStrategy}_${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
             const nowMs = Date.now();
 
-            // Proximity-Only WhatsApp Rule (Crypto only; Gold/Silver alert strictly at execution/entry point)
-            if (isCloseToEntry && !isGoldOrSilverAsset(sym)) {
+            // Stage 2 Approaching WhatsApp Pre-Alert (All assets including Gold & Silver when within PROXIMITY_ALERT_PCT)
+            if (isCloseToEntry) {
                 const approachingKey = `${zoneKey}_APPROACHING`;
                 const lastAppr = this.alertedZones.get(approachingKey);
                 if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
@@ -1975,6 +1975,7 @@ class StrategyScanner {
                     try {
                         await sendWhatsAppApproachingZoneAlert({
                             symbol: sym,
+                            activeStrategy,
                             isForexSignal: isForex,
                             spotReferencePrice: spotRef,
                             side: analysis.targetZone.side,
@@ -2502,13 +2503,18 @@ class StrategyScanner {
         }
 
         if (!this.isRunning || this.executingSymbols.has(sym)) return;
-        if (activeStrategy === 'ICT_AMD_VP_CROWD') return;
 
-        // MERGE_SMC_PLUS_SHARK: Execute clean post-Sweep/CHoCH SMC Order Block retest with Anti-Knife guard
-        const execFrames = [cached.scalp15m].filter(Boolean);
+        // Evaluate live ticks:
+        // - MERGE_SMC_PLUS_SHARK: instant SMC OB retest execution + Stage 2 approaching alert
+        // - ICT_AMD_VP_CROWD: Stage 2 approaching alert only (execution remains strictly on 1H candle close)
+        const execFrames = activeStrategy === 'ICT_AMD_VP_CROWD'
+            ? [cached.bestSetup || cached.intraday1h || cached.scalp15m].filter(Boolean)
+            : [cached.scalp15m].filter(Boolean);
         for (const tf of execFrames) {
             const z = tf.targetZone;
-            if (tf.setupStatus === 'WAITING_FOR_RETEST' && z) {
+            if (!z) continue;
+
+            if (activeStrategy !== 'ICT_AMD_VP_CROWD' && tf.setupStatus === 'WAITING_FOR_RETEST') {
                 const liveOpen = tf.liveCandleOpen ?? tf.candleClose ?? livePrice;
                 const liveAtr = tf.atr14 || 0;
                 const isBearKnife = liveAtr > 0 && (liveOpen - livePrice) > (liveAtr * 1.4);
@@ -2524,33 +2530,37 @@ class StrategyScanner {
                         .catch(e => console.error(`[Scanner WS Exec - ${sym}]`, e.message));
                     return;
                 }
+            }
 
-                // Trigger Stage 2 Approaching alert for crypto only (Gold/Silver alert strictly at execution/entry tap)
-                const dist = z.distancePct;
-                if (!isGoldOrSilverAsset(sym) && dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT) {
-                    const zoneKey = `${sym}_${z.side}_${z.entryLimit}_${z.sl}`;
-                    const approachingKey = `${zoneKey}_APPROACHING`;
-                    const nowMs = Date.now();
-                    const lastAppr = this.alertedZones.get(approachingKey);
-                    if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
-                        this.alertedZones.set(approachingKey, nowMs);
-                        sendWhatsAppApproachingZoneAlert({
-                            symbol: sym,
-                            isForexSignal: isForexAnalysisSymbol(sym),
-                            spotReferencePrice: this.forexSpotPrices ? (this.forexSpotPrices.get(sym) || null) : null,
-                            side: z.side,
-                            direction: z.side === 'BUY' ? 'LONG' : 'SHORT',
-                            tradeCategory: z.tradeCategory,
-                            expectedDuration: z.expectedDuration,
-                            trade_category: z.tradeCategory,
-                            expected_duration: z.expectedDuration,
-                            entry: z.entryLimit,
-                            sl: z.sl,
-                            tp: z.tp,
-                            livePrice,
-                            distancePct: dist
-                        }).catch(() => {});
-                    }
+            // Trigger Stage 2 Approaching alert across all assets (isolated per strategy)
+            const canWarnApproaching = activeStrategy === 'ICT_AMD_VP_CROWD'
+                ? tf.setupStatus === 'WATCHING_LIQUIDITY_POOL'
+                : tf.setupStatus === 'WAITING_FOR_RETEST';
+            const dist = z.distancePct;
+            if (canWarnApproaching && dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT) {
+                const zoneKey = `${activeStrategy}_${sym}_${z.side}_${z.entryLimit}_${z.sl}`;
+                const approachingKey = `${zoneKey}_APPROACHING`;
+                const nowMs = Date.now();
+                const lastAppr = this.alertedZones.get(approachingKey);
+                if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
+                    this.alertedZones.set(approachingKey, nowMs);
+                    sendWhatsAppApproachingZoneAlert({
+                        symbol: sym,
+                        activeStrategy,
+                        isForexSignal: isForexAnalysisSymbol(sym),
+                        spotReferencePrice: this.forexSpotPrices ? (this.forexSpotPrices.get(sym) || null) : null,
+                        side: z.side,
+                        direction: z.side === 'BUY' ? 'LONG' : 'SHORT',
+                        tradeCategory: z.tradeCategory,
+                        expectedDuration: z.expectedDuration,
+                        trade_category: z.tradeCategory,
+                        expected_duration: z.expectedDuration,
+                        entry: z.entryLimit,
+                        sl: z.sl,
+                        tp: z.tp,
+                        livePrice,
+                        distancePct: dist
+                    }).catch(() => {});
                 }
             }
         }

@@ -381,6 +381,10 @@ function formatApproachingZoneMessage(setup) {
         hour12: true 
     }) + ' IST';
 
+    const actionNote = setup.activeStrategy === 'ICT_AMD_VP_CROWD'
+        ? 'Action: *Price is near 1H Liquidity Pool / Value Area. Auto-execution triggers on 1H candle close reclaim + Delta confirmation.*'
+        : 'Action: *Price is very close to entry zone. Prepare for execution or place resting limit order.*';
+
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
 
@@ -393,7 +397,7 @@ function formatApproachingZoneMessage(setup) {
 • Planned Take Profit: *$${tp}*
 • Target RRR: *1:3* (Range: 1:2 to 1:4)
 • Current Price: *$${currentPrice}* (*${distPct}% from entry*)
-• Action: *Price is very close to entry zone. Prepare for execution or place resting limit order.*
+• ${actionNote}
 • Alert Time: *${timeIst}*`;
 
     return {
@@ -573,9 +577,6 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
     if (isSwingDisabledPayload(setupData)) {
         return { skipped: true, reason: 'Swing alerts disabled' };
     }
-    if (isGoldOrSilverAsset(setupData.symbol)) {
-        return { skipped: true, reason: 'Gold/Silver assets alert strictly at execution/entry point only' };
-    }
     const maxProx = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
     const rawDist = setupData.distancePct !== undefined ? setupData.distancePct : setupData.distPct;
     if (rawDist !== undefined && rawDist !== null && Number.isFinite(Number(rawDist)) && Math.abs(Number(rawDist)) > maxProx) {
@@ -585,8 +586,9 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
     const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
     const sl = setupData.stop_loss || setupData.sl || 'N/A';
     const side = (setupData.direction || setupData.side || 'BUY').toUpperCase();
+    const strategyPrefix = setupData.activeStrategy ? `${setupData.activeStrategy}_` : '';
 
-    const signature = `${symbol}_${side}_${entry}_${sl}_APPROACHING`;
+    const signature = `${strategyPrefix}${symbol}_${side}_${entry}_${sl}_APPROACHING`;
     const lastSent = sentSignatures.get(signature);
     const now = Date.now();
 
