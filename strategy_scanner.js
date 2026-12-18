@@ -846,7 +846,7 @@ class StrategyScanner {
         const lw = (Math.min(b.open, b.close) - b.low) / rng;
         const uw = (b.high - Math.max(b.open, b.close)) / rng;
         const body = Math.abs(b.close - b.open);
-        const volOk = avgVol <= 0 || (b.volume || 0) >= avgVol * 1.05;
+        const volOk = avgVol <= 0 || (b.volume || 0) >= avgVol * 0.85;
         const noChase = tr14 <= 0 || body <= tr14 * 1.45;
         const psychPriorBuy = p1.close < p1.open || lw >= 0.45;
         const psychPriorSell = p1.close > p1.open || uw >= 0.45;
