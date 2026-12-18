@@ -30,6 +30,7 @@ const {
     loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
     getRecentExecutionAuditFromDb,
+    loadRuntimeDeltaKeysFromDb,
     normalizeStrategyId
 } = require('./delta_bridge');
 const { 
@@ -1503,6 +1504,10 @@ class StrategyScanner {
      * Run multi-asset scan across all configured watchlists (BTC, ETH, XRP, Gold, Silver)
      */
     async scanOnce() {
+        if (!this._bootPolicyLoaded) {
+            this._bootPolicyLoaded = true;
+            await loadRuntimeDeltaKeysFromDb().catch(() => {});
+        }
         await this.refreshAccountHealth(false);
         await this.refreshOpenPositionsForBreakeven();
         const timestampStr = new Date().toISOString().replace('T', ' ').substring(0, 19);
@@ -1580,6 +1585,10 @@ class StrategyScanner {
      */
     async checkArmed5mConfirmations() {
         if (!this.isRunning || this.armedZoneTaps.size === 0) return;
+        if (normalizeStrategyId(loadConfig().risk?.active_strategy) === 'ICT_AMD_VP_CROWD') {
+            this.armedZoneTaps.clear();
+            return;
+        }
         const nowMs = Date.now();
 
         for (const [sym, armed] of Array.from(this.armedZoneTaps.entries())) {
@@ -1687,7 +1696,6 @@ class StrategyScanner {
                 };
 
                 this.armedZoneTaps.delete(sym);
-                this.lastComboTradeAt.set(sym, nowMs);
 
                 // Keep UI status synchronized
                 const st = this.symbolStatuses.get(sym);
@@ -1713,6 +1721,7 @@ class StrategyScanner {
      */
     async checkSharkLiquiditySweeps() {
         if (!this.isRunning) return;
+        if (normalizeStrategyId(loadConfig().risk?.active_strategy) === 'ICT_AMD_VP_CROWD') return;
         const nowMs = Date.now();
         const expectedClosed5mStart = (Math.floor(nowMs / 300000) - 1) * 300000;
 
@@ -1822,7 +1831,6 @@ class StrategyScanner {
                 };
 
                 this.armedZoneTaps.delete(sym);
-                this.lastComboTradeAt.set(sym, nowMs);
 
                 if (st?.scalp15m) {
                     st.scalp15m.setupStatus = 'READY_FOR_EXECUTION';
@@ -2706,6 +2714,7 @@ class StrategyScanner {
         this.timer = setInterval(() => this.scanOnce(), this.intervalMs);
         this.m5CheckTimer = setInterval(() => {
             if (!this.isRunning) return;
+            if (normalizeStrategyId(loadConfig().risk?.active_strategy) === 'ICT_AMD_VP_CROWD') return;
             this.checkSharkLiquiditySweeps().catch(() => {});
         }, 15000);
         this.forexTimer = setInterval(() => this.pollForexQuotes().catch(() => {}), 20000);

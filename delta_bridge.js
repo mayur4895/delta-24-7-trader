@@ -4002,6 +4002,7 @@ module.exports = {
     loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
     getRecentExecutionAuditFromDb,
+    loadRuntimeDeltaKeysFromDb,
     normalizeStrategyId
 };
 
