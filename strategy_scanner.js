@@ -594,6 +594,7 @@ class StrategyScanner {
                         tradeCategory: tradeClass.category,
                         expectedDuration: tradeClass.duration,
                         timeframe: '15M',
+                        strategyTag: 'MERGE_SMC_PLUS_SHARK',
                         time: closedCandle.time,
                         createdIdx: closedIdx
                     };
@@ -629,6 +630,7 @@ class StrategyScanner {
                         tradeCategory: tradeClass.category,
                         expectedDuration: tradeClass.duration,
                         timeframe: '15M',
+                        strategyTag: 'MERGE_SMC_PLUS_SHARK',
                         time: closedCandle.time,
                         createdIdx: closedIdx
                     };
@@ -676,6 +678,7 @@ class StrategyScanner {
                 tradeCategory: targetZone.tradeCategory || this.classifyTrade(0.5, resolution).category,
                 expectedDuration: targetZone.expectedDuration || this.classifyTrade(0.5, resolution).duration,
                 timeframe: targetZone.timeframe || tfLabel,
+                strategyTag: 'MERGE_SMC_PLUS_SHARK',
                 rrr: `${rrrLabel} (+1.15R BE)`,
                 rrrNum: targetRrr,
                 rrrLabel,
@@ -691,12 +694,22 @@ class StrategyScanner {
 
     onStrategyChanged(nextStrategy) {
         const clean = normalizeStrategyId(nextStrategy);
+        this.symbolStatuses.clear();
         this.armedZoneTaps.clear();
         this.lastBarTimes.clear();
         this.last5mSweepEvaluated.clear();
         this.last15mSweepEvaluated.clear();
         this.last1hAmdEvaluated.clear();
-        this.logMessage(`🔄 [STRATEGY SWITCHED] Active Strategy -> ${clean}. Open delta positions keep existing SL/TP brackets.`);
+        this.latestStatus = {
+            ...this.latestStatus,
+            activeStrategy: clean,
+            setupBuilt: false,
+            setupStatus: 'INITIALIZING',
+            setupStatusLabel: `🔄 SWITCHED TO ${clean}`,
+            targetZone: null,
+            summary: `Switched strategy to ${clean}; scanning fresh setups...`
+        };
+        this.logMessage(`🔄 [STRATEGY SWITCHED] Active Strategy -> ${clean}. Cleared prior strategy cache; only ${clean} code will execute. Open Delta positions keep existing SL/TP brackets.`);
         if (this.isRunning) {
             this.scanOnce().catch(() => {});
         }
@@ -1737,7 +1750,7 @@ class StrategyScanner {
             const sweepTrend = scalp.strongTrend || scalp.trend;
             if (sweepTrend !== 'BULLISH' && sweepTrend !== 'BEARISH') continue;
 
-            const lastComboAt = this.lastComboTradeAt.get(sym) || 0;
+            const lastComboAt = this.lastComboTradeAt.get(`MERGE_SMC_PLUS_SHARK_${sym}`) || 0;
             if ((nowMs - lastComboAt) < (60 * 60 * 1000)) {
                 this.last5mSweepEvaluated.set(sym, expectedClosed5mStart);
                 continue;
@@ -1826,6 +1839,7 @@ class StrategyScanner {
                     tradeCategory: tradeClass.category,
                     expectedDuration: tradeClass.duration,
                     timeframe: '15M',
+                    strategyTag: 'MERGE_SMC_PLUS_SHARK',
                     time: bar5.time,
                     createdIdx: closedIdx
                 };
@@ -1860,6 +1874,11 @@ class StrategyScanner {
         }
 
         const activeStrategy = mtf.activeStrategy || normalizeStrategyId(loadConfig().risk?.active_strategy);
+        const liveStrategyNow = normalizeStrategyId(loadConfig().risk?.active_strategy);
+        if (activeStrategy !== liveStrategyNow) {
+            this.logMessage(`⏭️ [STRATEGY CHANGED MID-SCAN - ${sym}] Discarded stale ${activeStrategy} result; active strategy is now ${liveStrategyNow}.`);
+            return;
+        }
         const analysis = activeStrategy === 'ICT_AMD_VP_CROWD'
             ? (mtf.bestSetup || mtf.intraday1h || mtf.scalp15m)
             : (mtf.scalp15m || mtf.bestSetup);
@@ -1877,6 +1896,7 @@ class StrategyScanner {
 
         const statusObj = {
             running: this.isRunning,
+            activeStrategy,
             symbol: sym,
             isAlertOnly: isForex,
             feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
@@ -1929,7 +1949,7 @@ class StrategyScanner {
             analysis.shark15mZone &&
             analysis.candleTime &&
             this.last15mSweepEvaluated.get(sym) !== analysis.candleTime &&
-            (Date.now() - (this.lastComboTradeAt.get(sym) || 0)) >= (60 * 60 * 1000)
+            (Date.now() - (this.lastComboTradeAt.get(`MERGE_SMC_PLUS_SHARK_${sym}`) || 0)) >= (60 * 60 * 1000)
         ) {
             this.last15mSweepEvaluated.set(sym, analysis.candleTime);
             this.logMessage(
@@ -1943,7 +1963,7 @@ class StrategyScanner {
                 this.logMessage(`[TARGET - ${sym}] [${analysis.targetZone.tradeCategory || '🎯 INTRADAY'}] ${analysis.targetZone.type}: $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | Distance: ${dist}%`);
             }
 
-            const zoneKey = `${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
+            const zoneKey = `${activeStrategy}_${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
             const nowMs = Date.now();
 
             // Proximity-Only WhatsApp Rule (Crypto only; Gold/Silver alert strictly at execution/entry point)
@@ -1990,21 +2010,28 @@ class StrategyScanner {
      */
     async processReadySignal(sym, zone, triggerPrice, triggerSource = 'WS_REALTIME_TICK') {
         if (!zone || !this.isRunning) return;
+        const activeStrategy = normalizeStrategyId(loadConfig().risk?.active_strategy);
+        const zoneStrategy = normalizeStrategyId(zone.strategyTag || activeStrategy);
+        if (zoneStrategy !== activeStrategy) {
+            this.logMessage(`⏭️ [STRATEGY ISOLATION - ${sym}] Ignored ${zoneStrategy} signal while ${activeStrategy} is active.`);
+            return;
+        }
         const zoneCat = String(zone.tradeCategory || '').toUpperCase();
         const zoneTf = String(zone.timeframe || '').toUpperCase();
         if (zoneCat.includes('SWING') || zoneTf === '4H') {
             this.logMessage(`⏭️ [SWING DISABLED - ${sym}] Ignored 4H Swing signal (Swing execution & WhatsApp alerts disabled).`);
             return;
         }
-        const zoneKey = `${sym}_${zone.side}_${zone.entryLimit}_${zone.sl}`;
-        const baseZoneKey = `${sym}_${zone.side}_BASE_${zone.time || zone.createdIdx}`;
+        const zoneKey = `${activeStrategy}_${sym}_${zone.side}_${zone.entryLimit}_${zone.sl}`;
+        const baseZoneKey = `${activeStrategy}_${sym}_${zone.side}_BASE_${zone.time || zone.createdIdx}`;
+        const cooldownKey = `${activeStrategy}_${sym}`;
         const nowMs = Date.now();
         const prevExec = this.executedZones.get(zoneKey);
         const prevBaseExec = this.executedZones.get(baseZoneKey);
 
-        const lastComboAt = this.lastComboTradeAt.get(sym) || 0;
+        const lastComboAt = this.lastComboTradeAt.get(cooldownKey) || 0;
 
-        // Strict concurrency & cooldown deduplication (prevents duplicate trades on rapid ticks)
+        // Strict concurrency & cooldown deduplication (isolated per strategy)
         if (
             this.executingSymbols.has(sym) ||
             (prevExec && (nowMs - prevExec) < (12 * 60 * 60 * 1000)) ||
@@ -2017,7 +2044,7 @@ class StrategyScanner {
         this.executingSymbols.add(sym);
         this.executedZones.set(zoneKey, nowMs);
         this.executedZones.set(baseZoneKey, nowMs);
-        this.lastComboTradeAt.set(sym, nowMs);
+        this.lastComboTradeAt.set(cooldownKey, nowMs);
 
         try {
             // FOREX OANDA ASSETS (XAUUSD & XAGUSD): Strictly ALERT-ONLY — NEVER auto-execute on Delta Exchange!
@@ -2443,6 +2470,8 @@ class StrategyScanner {
 
         const cached = this.symbolStatuses.get(sym);
         if (!cached) return;
+        const activeStrategy = normalizeStrategyId(loadConfig().risk?.active_strategy);
+        if (cached.activeStrategy && cached.activeStrategy !== activeStrategy) return;
 
         cached.livePrice = livePrice;
         if (this.latestStatus && this.latestStatus.symbol === sym) {
@@ -2473,7 +2502,6 @@ class StrategyScanner {
         }
 
         if (!this.isRunning || this.executingSymbols.has(sym)) return;
-        const activeStrategy = normalizeStrategyId(loadConfig().risk?.active_strategy);
         if (activeStrategy === 'ICT_AMD_VP_CROWD') return;
 
         // MERGE_SMC_PLUS_SHARK: Execute clean post-Sweep/CHoCH SMC Order Block retest with Anti-Knife guard
