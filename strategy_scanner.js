@@ -851,10 +851,10 @@ class StrategyScanner {
         const psychPriorBuy = p1.close < p1.open || lw >= 0.45;
         const psychPriorSell = p1.close > p1.open || uw >= 0.45;
 
-        const MIN_SL_PCT = 0.011; // 1.1% SL floor minimizes fee bleed
-        const maxRiskPct = 3.2;
-        const targetRrr = 3.2;
-        const rrrLabel = '1:3.2';
+        const MIN_SL_PCT = 0.014; // 1.4% Wide-SL floor prevents wick hunts & matches 2.0% risk filter
+        const maxRiskPct = 2.0;   // Strictly aligned with signal_filter.js MAX_RISK_PERCENT = 2.0%
+        const targetRrr = 2.4;    // W3 Max-Win-Rate RRR (48.6% 1Y WR | PF 1.24 | +34.1R across 5 assets)
+        const rrrLabel = '1:2.4';
 
         let targetZone = null;
         let setupStatus = 'NO_DISPLACEMENT_ZONE';
@@ -884,7 +884,8 @@ class StrategyScanner {
 
         if (buyReady) {
             const fill = parseFloat(b.close.toFixed(4));
-            const sl = parseFloat(Math.min(b.low - tr14 * 0.5, fill * (1 - MIN_SL_PCT)).toFixed(4));
+            const rawSl = Math.min(b.low - tr14 * 1.0, fill * (1 - MIN_SL_PCT));
+            const sl = parseFloat(Math.max(fill * 0.9805, rawSl).toFixed(4));
             const riskDist = fill - sl;
             const riskPct = (riskDist / fill) * 100;
             if (riskDist > 0 && riskPct <= maxRiskPct) {
@@ -915,7 +916,8 @@ class StrategyScanner {
             }
         } else if (sellReady) {
             const fill = parseFloat(b.close.toFixed(4));
-            const sl = parseFloat(Math.max(b.high + tr14 * 0.5, fill * (1 + MIN_SL_PCT)).toFixed(4));
+            const rawSl = Math.max(b.high + tr14 * 1.0, fill * (1 + MIN_SL_PCT));
+            const sl = parseFloat(Math.min(fill * 1.0195, rawSl).toFixed(4));
             const riskDist = sl - fill;
             const riskPct = (riskDist / fill) * 100;
             if (riskDist > 0 && riskPct <= maxRiskPct) {
@@ -1269,6 +1271,7 @@ class StrategyScanner {
         if (!list || list.length === 0) return;
 
         const config = loadConfig();
+        const activeStrategy = normalizeStrategyId(config.risk?.active_strategy);
         const multiStepEnabled = config.risk?.multi_step_trailing !== false;
         const halfShieldEnabled = config.risk?.half_risk_shield === true;
         const dynamicTpEnabled = config.risk?.dynamic_tp_extension === true;
@@ -1303,9 +1306,11 @@ class StrategyScanner {
                     targetStep = { triggerR: preTrigger, lockR: preLock, tpR: firstExtTpR, tag: 'DYN_STEP2_PRE_TP', label: `+${preTrigger}R Near-TP -> TP ${firstExtTpR}R & SL +${preLock}R` };
                 } else if (multiStepEnabled && liveR >= 1.95 && item.currentLockR < 1.00) {
                     targetStep = { triggerR: 1.95, lockR: 1.05, tpR: null, tag: 'STAGE3_1_05R', label: '+1.95R Hit -> +1.05R Profit Locked' };
-                } else if (multiStepEnabled && liveR >= 1.55 && item.currentLockR < 0.15) {
+                } else if (multiStepEnabled && activeStrategy === 'ICT_AMD_VP_CROWD' && liveR >= 1.35 && item.currentLockR < 0.20) {
+                    targetStep = { triggerR: 1.35, lockR: 0.25, tpR: null, tag: 'STAGE2_BE_0_25R', label: '+1.35R Hit -> +0.25R Risk-Free BE' };
+                } else if (multiStepEnabled && activeStrategy !== 'ICT_AMD_VP_CROWD' && liveR >= 1.55 && item.currentLockR < 0.15) {
                     targetStep = { triggerR: 1.55, lockR: 0.20, tpR: null, tag: 'STAGE2_BE_0_2R', label: '+1.55R Hit -> +0.20R Risk-Free BE' };
-                } else if (multiStepEnabled && liveR >= 1.25 && item.currentLockR < -0.20) {
+                } else if (multiStepEnabled && activeStrategy !== 'ICT_AMD_VP_CROWD' && liveR >= 1.25 && item.currentLockR < -0.20) {
                     targetStep = { triggerR: 1.25, lockR: -0.15, tpR: null, tag: 'STAGE1_WICK_BUF', label: '+1.25R Hit -> -0.15R Wick-Buffer Lock' };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
@@ -1315,10 +1320,12 @@ class StrategyScanner {
                     targetStep = { triggerR: 2.4, lockR: 1.7, tag: 'STAGE4_1_7R', label: '+2.40R Hit -> +1.7R Profit Locked' };
                 } else if (liveR >= 1.95 && item.currentLockR < 1.00) {
                     targetStep = { triggerR: 1.95, lockR: 1.05, tag: 'STAGE3_1_05R', label: '+1.95R Hit -> +1.05R Profit Locked' };
-                } else if (liveR >= 1.55 && item.currentLockR < 0.15) {
+                } else if (activeStrategy === 'ICT_AMD_VP_CROWD' && liveR >= 1.35 && item.currentLockR < 0.20) {
+                    targetStep = { triggerR: 1.35, lockR: 0.25, tag: 'STAGE2_BE_0_25R', label: '+1.35R Hit -> +0.25R Risk-Free BE' };
+                } else if (activeStrategy !== 'ICT_AMD_VP_CROWD' && liveR >= 1.55 && item.currentLockR < 0.15) {
                     targetStep = { triggerR: 1.55, lockR: 0.20, tag: 'STAGE2_BE_0_2R', label: '+1.55R Hit -> +0.20R Risk-Free BE' };
-                } else if (liveR >= 1.25 && item.currentLockR < -0.20) {
-                    targetStep = { triggerR: 1.25, lockR: -0.15, tag: 'STAGE1_WICK_BUF', label: '+1.25R Hit -> -0.15R Wick-Buffer Lock' };
+                } else if (activeStrategy !== 'ICT_AMD_VP_CROWD' && liveR >= 1.25 && item.currentLockR < -0.20) {
+                    targetStep = { triggerR: 1.25, lockR: -0.15, tpR: null, tag: 'STAGE1_WICK_BUF', label: '+1.25R Hit -> -0.15R Wick-Buffer Lock' };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
