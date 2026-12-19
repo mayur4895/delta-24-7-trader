@@ -14,7 +14,7 @@ const path = require('path');
 const STATE_FILE = path.join(__dirname, 'daily_trades.json');
 const MAX_DAILY_TRADES = Infinity; // Unlimited trades per day
 const MIN_RRR = 2.0; // 1:2
-const MAX_RRR = 4.0; // 1:4
+const MAX_RRR = 4.5; // Allow up to 1:4.5 for Squeeze Runner strategy
 const DEFAULT_RRR = 3.0; // 1:3
 const MAX_RISK_PERCENT = 2.0; // 2.0% max SL distance to keep risk tight
 

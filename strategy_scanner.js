@@ -79,6 +79,7 @@ class StrategyScanner {
         this.last5mSweepEvaluated = new Map(); // symbol -> closed 5M candle time already checked for Shark Sweep
         this.last15mSweepEvaluated = new Map(); // symbol -> closed 15M candle time already checked for Shark Sweep
         this.last1hAmdEvaluated = new Map(); // symbol -> closed 1H candle time already checked for ICT_AMD_VP_CROWD
+        this.last15mSqueezeEvaluated = new Map(); // symbol -> closed 15M candle time already checked for SQUEEZE_SHARP_VWAP
         this.lastComboTradeAt = new Map(); // symbol -> timestamp of last MERGE_SMC_PLUS_SHARK execution
         this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
         this.m5CheckTimer = null;
@@ -700,6 +701,7 @@ class StrategyScanner {
         this.last5mSweepEvaluated.clear();
         this.last15mSweepEvaluated.clear();
         this.last1hAmdEvaluated.clear();
+        this.last15mSqueezeEvaluated.clear();
         this.latestStatus = {
             ...this.latestStatus,
             activeStrategy: clean,
@@ -1058,6 +1060,278 @@ class StrategyScanner {
     }
 
     /**
+     * Rolling 24H VWAP (96 x 15M bars) strictly over historical window
+     */
+    computeVwap(candles, endIdx, lookback = 96) {
+        const start = Math.max(0, endIdx - lookback + 1);
+        let pv = 0;
+        let vol = 0;
+        for (let k = start; k <= endIdx; k++) {
+            const tp = (candles[k].high + candles[k].low + candles[k].close) / 3;
+            const v = Math.max(candles[k].volume || 1, 1);
+            pv += tp * v;
+            vol += v;
+        }
+        return vol > 0 ? pv / vol : candles[endIdx].close;
+    }
+
+    /**
+     * 14-period Choppiness Index (> 54 = sideways chop coil, <= 54 = trending)
+     */
+    computeChoppinessIndex(candles, endIdx, period = 14) {
+        if (endIdx < period + 1) return 50;
+        let atrSum = 0;
+        let hh = -Infinity;
+        let ll = Infinity;
+        for (let k = endIdx - period + 1; k <= endIdx; k++) {
+            const c = candles[k];
+            const p = candles[k - 1];
+            atrSum += Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
+            if (c.high > hh) hh = c.high;
+            if (c.low < ll) ll = c.low;
+        }
+        const rng = hh - ll;
+        if (rng <= 0 || atrSum <= 0) return 50;
+        return (100 * Math.log10(atrSum / rng)) / Math.log10(period);
+    }
+
+    /**
+     * Strategy 3: 15M Volatility Squeeze + VWAP Sharp Expansion (Final_B)
+     * 1Y Backtest (BTC/ETH/XRP/PAXG/SLVON): 1,321 trades (~5/day w/ XAU+XAG alerts) | 46.1% WR | PF 1.11 | +76.8R | Chop: 47.4% WR (+24.8R)
+     */
+    async analyzeSqueezeSharpVwapMultiTimeframe(targetSymbol = this.symbol) {
+        const candles15m = await this.fetchDeltaCandles(targetSymbol, '15', 5);
+        if (!Array.isArray(candles15m) || candles15m.length < 215) {
+            return {
+                symbol: targetSymbol,
+                error: 'INSUFFICIENT_DATA',
+                message: `Need 215+ 15M candles for Squeeze+VWAP; got ${candles15m?.length || 0}`
+            };
+        }
+
+        const closedIdx = candles15m.length - 2;
+        const b = candles15m[closedIdx];
+        const liveCandle = candles15m[candles15m.length - 1];
+        const wsTickPrice = this.livePrices ? this.livePrices.get(targetSymbol.toUpperCase()) : null;
+        const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : liveCandle.close;
+
+        const atrs = this.computeATR(candles15m, 14);
+        const emas50 = this.computeEMA(candles15m, 50);
+        const emas200 = this.computeEMA(candles15m, 200);
+        const tr14 = atrs[closedIdx] || Math.abs(b.high - b.low);
+        const ema50 = emas50[closedIdx];
+        const ema200 = emas200[closedIdx];
+        const vwap = this.computeVwap(candles15m, closedIdx, 96);
+        const chop = this.computeChoppinessIndex(candles15m, closedIdx, 14);
+
+        let hh16 = -Infinity;
+        let ll16 = Infinity;
+        for (let k = Math.max(0, closedIdx - 16); k < closedIdx; k++) {
+            if (candles15m[k].high > hh16) hh16 = candles15m[k].high;
+            if (candles15m[k].low < ll16) ll16 = candles15m[k].low;
+        }
+        let avgVol = 0;
+        for (let k = Math.max(0, closedIdx - 20); k < closedIdx; k++) {
+            avgVol += (candles15m[k].volume || 0);
+        }
+        avgVol /= 20;
+
+        const body = Math.abs(b.close - b.open);
+        const dr = this.computeBarDeltaRatio(b);
+        const boxWidth = hh16 - ll16;
+        const isSqueeze = tr14 > 0 && boxWidth <= tr14 * 5.5;
+        const volOk = avgVol <= 0 || (b.volume || 0) >= avgVol * 1.3;
+        const impulseOk = tr14 > 0 && body >= tr14 * 1.05 && body <= tr14 * 1.75;
+
+        const buyReady = isSqueeze && volOk && impulseOk && b.close > hh16 && dr >= 0.50 && b.close > ema50 && b.close > ema200 && b.close > vwap;
+        const sellReady = isSqueeze && volOk && impulseOk && b.close < ll16 && dr <= -0.50 && b.close < ema50 && b.close < ema200 && b.close < vwap;
+
+        const bias = (b.close > ema50 && b.close > ema200 && b.close > vwap)
+            ? 'BULLISH'
+            : (b.close < ema50 && b.close < ema200 && b.close < vwap)
+                ? 'BEARISH'
+                : 'NEUTRAL';
+
+        const MIN_SL_PCT = 0.015;
+        const targetRrr = 4.5;
+        const rrrLabel = '1:4.5';
+
+        let targetZone = null;
+        let setupStatus = 'NO_DISPLACEMENT_ZONE';
+        let setupStatusLabel = chop >= 54 ? '🌀 CHOP COIL: MONITORING SQUEEZE BOX' : '⚪ TREND: WATCHING COMPRESSION COIL';
+
+        if (buyReady) {
+            const fill = parseFloat(b.close.toFixed(4));
+            const sl = parseFloat(Math.max(fill * 0.9805, Math.min(ll16, fill * (1 - MIN_SL_PCT))).toFixed(4));
+            const riskDist = fill - sl;
+            const riskPct = (riskDist / fill) * 100;
+            if (riskDist > 0 && riskPct <= 1.95) {
+                const tp = parseFloat((fill + riskDist * targetRrr).toFixed(4));
+                setupStatus = 'READY_FOR_EXECUTION';
+                setupStatusLabel = '⚡ SQUEEZE BREAKOUT LONG: SHARP VWAP EXPANSION';
+                targetZone = {
+                    type: 'DEMAND',
+                    side: 'BUY',
+                    top: fill,
+                    bottom: parseFloat(ll16.toFixed(4)),
+                    entryLimit: fill,
+                    sl,
+                    tp,
+                    riskDist: parseFloat(riskDist.toFixed(4)),
+                    rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
+                    riskPct: parseFloat(riskPct.toFixed(2)),
+                    tradeCategory: '⚡ SCALPING',
+                    expectedDuration: '~30 Min to 4 Hours',
+                    timeframe: '15M',
+                    strategyTag: 'SQUEEZE_SHARP_VWAP',
+                    rrr: `${rrrLabel} (Runner)`,
+                    rrrNum: targetRrr,
+                    rrrLabel,
+                    distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
+                    distancePct: parseFloat((((currentPrice - fill) / currentPrice) * 100).toFixed(2))
+                };
+            }
+        } else if (sellReady) {
+            const fill = parseFloat(b.close.toFixed(4));
+            const sl = parseFloat(Math.min(fill * 1.0195, Math.max(hh16, fill * (1 + MIN_SL_PCT))).toFixed(4));
+            const riskDist = sl - fill;
+            const riskPct = (riskDist / fill) * 100;
+            if (riskDist > 0 && riskPct <= 1.95) {
+                const tp = parseFloat((fill - riskDist * targetRrr).toFixed(4));
+                setupStatus = 'READY_FOR_EXECUTION';
+                setupStatusLabel = '⚡ SQUEEZE BREAKOUT SHORT: SHARP VWAP EXPANSION';
+                targetZone = {
+                    type: 'SUPPLY',
+                    side: 'SELL',
+                    top: parseFloat(hh16.toFixed(4)),
+                    bottom: fill,
+                    entryLimit: fill,
+                    sl,
+                    tp,
+                    riskDist: parseFloat(riskDist.toFixed(4)),
+                    rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
+                    riskPct: parseFloat(riskPct.toFixed(2)),
+                    tradeCategory: '⚡ SCALPING',
+                    expectedDuration: '~30 Min to 4 Hours',
+                    timeframe: '15M',
+                    strategyTag: 'SQUEEZE_SHARP_VWAP',
+                    rrr: `${rrrLabel} (Runner)`,
+                    rrrNum: targetRrr,
+                    rrrLabel,
+                    distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
+                    distancePct: parseFloat((((fill - currentPrice) / currentPrice) * 100).toFixed(2))
+                };
+            }
+        }
+
+        if (!targetZone && bias !== 'NEUTRAL') {
+            if (bias === 'BULLISH') {
+                const rim = parseFloat(hh16.toFixed(4));
+                const slPrev = parseFloat(Math.max(rim * 0.9805, Math.min(ll16, rim * (1 - MIN_SL_PCT))).toFixed(4));
+                const rDist = rim - slPrev;
+                setupStatus = 'WATCHING_COMPRESSION_COIL';
+                setupStatusLabel = isSqueeze ? '🟡 SQUEEZE ARMED: WATCHING UPWARD BREAKOUT' : '⏳ WATCHING 15M HIGH / VWAP EXPANSION';
+                targetZone = {
+                    type: 'DEMAND',
+                    side: 'BUY',
+                    top: rim,
+                    bottom: slPrev,
+                    entryLimit: rim,
+                    sl: slPrev,
+                    tp: parseFloat((rim + rDist * targetRrr).toFixed(4)),
+                    riskDist: parseFloat(rDist.toFixed(4)),
+                    rewardDist: parseFloat((rDist * targetRrr).toFixed(4)),
+                    riskPct: parseFloat(((rDist / rim) * 100).toFixed(2)),
+                    tradeCategory: '⚡ SCALPING',
+                    expectedDuration: '~30 Min to 4 Hours',
+                    timeframe: '15M',
+                    strategyTag: 'SQUEEZE_SHARP_VWAP',
+                    rrr: `${rrrLabel} (Runner)`,
+                    rrrNum: targetRrr,
+                    rrrLabel,
+                    distanceUsd: parseFloat(Math.abs(rim - currentPrice).toFixed(4)),
+                    distancePct: parseFloat((((rim - currentPrice) / currentPrice) * 100).toFixed(2))
+                };
+            } else {
+                const rim = parseFloat(ll16.toFixed(4));
+                const slPrev = parseFloat(Math.min(rim * 1.0195, Math.max(hh16, rim * (1 + MIN_SL_PCT))).toFixed(4));
+                const rDist = slPrev - rim;
+                setupStatus = 'WATCHING_COMPRESSION_COIL';
+                setupStatusLabel = isSqueeze ? '🟡 SQUEEZE ARMED: WATCHING DOWNWARD BREAKOUT' : '⏳ WATCHING 15M LOW / VWAP EXPANSION';
+                targetZone = {
+                    type: 'SUPPLY',
+                    side: 'SELL',
+                    top: slPrev,
+                    bottom: rim,
+                    entryLimit: rim,
+                    sl: slPrev,
+                    tp: parseFloat((rim - rDist * targetRrr).toFixed(4)),
+                    riskDist: parseFloat(rDist.toFixed(4)),
+                    rewardDist: parseFloat((rDist * targetRrr).toFixed(4)),
+                    riskPct: parseFloat(((rDist / rim) * 100).toFixed(2)),
+                    tradeCategory: '⚡ SCALPING',
+                    expectedDuration: '~30 Min to 4 Hours',
+                    timeframe: '15M',
+                    strategyTag: 'SQUEEZE_SHARP_VWAP',
+                    rrr: `${rrrLabel} (Runner)`,
+                    rrrNum: targetRrr,
+                    rrrLabel,
+                    distanceUsd: parseFloat(Math.abs(currentPrice - rim).toFixed(4)),
+                    distancePct: parseFloat((((currentPrice - rim) / currentPrice) * 100).toFixed(2))
+                };
+            }
+        }
+
+        const isForex = isForexAnalysisSymbol(targetSymbol);
+        const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(targetSymbol.toUpperCase()) || null) : null;
+        const deltaStr = `${dr >= 0 ? '+' : ''}${(dr * 100).toFixed(0)}%`;
+        const simpleExplanation = targetZone && setupStatus === 'READY_FOR_EXECUTION'
+            ? `Squeeze+VWAP ${targetZone.side}: 15M Coil (${boxWidth.toFixed(2)} <= ${(tr14 * 5.5).toFixed(2)}) broke out w/ ${deltaStr} Delta & VWAP $${vwap.toFixed(2)}.`
+            : `15M Squeeze+VWAP: Box [$${ll16.toFixed(2)}-$${hh16.toFixed(2)}] (${isSqueeze ? 'COILED' : 'WIDE'}) | VWAP $${vwap.toFixed(2)} | Chop ${chop.toFixed(0)} | Delta ${deltaStr}.`;
+
+        const payload15M = {
+            symbol: targetSymbol,
+            activeStrategy: 'SQUEEZE_SHARP_VWAP',
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            timeframe: '15M',
+            resolution: '15',
+            livePrice: currentPrice,
+            liveCandleOpen: liveCandle.open,
+            candleClose: b.close,
+            candleTime: new Date(b.time).toISOString(),
+            trend: bias,
+            trendConfluence: bias === 'BULLISH' ? 'BUY_ONLY' : bias === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT',
+            ema4h: parseFloat(vwap.toFixed(4)),
+            ema200: parseFloat(ema200.toFixed(4)),
+            atr14: parseFloat(tr14.toFixed(4)),
+            barDeltaRatio: parseFloat(dr.toFixed(3)),
+            setupBuilt: setupStatus === 'READY_FOR_EXECUTION',
+            setupStatus,
+            setupStatusLabel,
+            targetZone,
+            tradeCategory: '⚡ SCALPING',
+            expectedDuration: '~30 Min to 4 Hours',
+            simpleExplanation,
+            analysisTime: new Date().toISOString()
+        };
+
+        return {
+            symbol: targetSymbol,
+            activeStrategy: 'SQUEEZE_SHARP_VWAP',
+            livePrice: currentPrice,
+            trend: bias,
+            macro4hTrend: bias,
+            scalp15m: payload15M,
+            intraday1h: payload15M,
+            swing4h: null,
+            bestSetup: payload15M,
+            analysisTime: new Date().toISOString()
+        };
+    }
+
+    /**
      * Parallel Multi-Timeframe Institutional Engine (Variant D):
      * Uses 4H solely as higher-timeframe macro trend filter (Swing trading disabled),
      * then runs 15M (Primary Execution) and 1H (Diagnostic) with strict 4H trend confluence.
@@ -1067,6 +1341,9 @@ class StrategyScanner {
             const activeStrategy = normalizeStrategyId(loadConfig().risk?.active_strategy);
             if (activeStrategy === 'ICT_AMD_VP_CROWD') {
                 return await this.analyzeIctAmdVpMultiTimeframe(targetSymbol);
+            }
+            if (activeStrategy === 'SQUEEZE_SHARP_VWAP') {
+                return await this.analyzeSqueezeSharpVwapMultiTimeframe(targetSymbol);
             }
 
             const ht4h = await this.analyzeMarket(targetSymbol, '240');
@@ -1116,10 +1393,11 @@ class StrategyScanner {
                 : [{ userId: 'admin', role: 'ADMIN', config: loadConfig() }];
 
             const liveConf = loadConfig();
+            const activeStrategy = normalizeStrategyId(liveConf.risk?.active_strategy);
             const multiStepEnabled = liveConf.risk?.multi_step_trailing !== false;
             const halfShieldEnabled = liveConf.risk?.half_risk_shield === true;
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
-            const maxTrackLockR = dynamicTpEnabled
+            const maxTrackLockR = (dynamicTpEnabled || activeStrategy === 'SQUEEZE_SHARP_VWAP')
                 ? 4.55
                 : (multiStepEnabled ? 1.65 : (halfShieldEnabled ? -0.45 : -999));
             const newMap = new Map();
@@ -1314,6 +1592,16 @@ class StrategyScanner {
                     targetStep = { triggerR: 1.25, lockR: -0.15, tpR: null, tag: 'STAGE1_WICK_BUF', label: '+1.25R Hit -> -0.15R Wick-Buffer Lock' };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
+                }
+            } else if (multiStepEnabled && activeStrategy === 'SQUEEZE_SHARP_VWAP') {
+                // Squeeze+VWAP Runner Trailing: +1.40R -> +0.25R BE, then trail 0.90R behind peak from +2.0R up to +4.5R
+                const trailLock = parseFloat((liveR - 0.90).toFixed(2));
+                if (liveR >= 2.0 && trailLock >= item.currentLockR + 0.15) {
+                    targetStep = { triggerR: parseFloat(liveR.toFixed(2)), lockR: trailLock, tag: 'SQUEEZE_RUNNER_TRAIL', label: `+${liveR.toFixed(2)}R Runner -> SL +${trailLock.toFixed(2)}R` };
+                } else if (liveR >= 1.40 && item.currentLockR < 0.20) {
+                    targetStep = { triggerR: 1.40, lockR: 0.25, tag: 'STAGE2_BE_0_25R', label: '+1.40R Hit -> +0.25R Risk-Free BE' };
+                } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
+                    targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
             } else if (multiStepEnabled) {
                 if (liveR >= 2.4 && item.currentLockR < 1.65) {
@@ -1541,7 +1829,7 @@ class StrategyScanner {
             }
         }
         const activeStrategy = normalizeStrategyId(loadConfig().risk?.active_strategy);
-        if (activeStrategy !== 'ICT_AMD_VP_CROWD') {
+        if (activeStrategy === 'MERGE_SMC_PLUS_SHARK') {
             await this.checkSharkLiquiditySweeps().catch(() => {});
         }
     }
@@ -1605,7 +1893,7 @@ class StrategyScanner {
      */
     async checkArmed5mConfirmations() {
         if (!this.isRunning || this.armedZoneTaps.size === 0) return;
-        if (normalizeStrategyId(loadConfig().risk?.active_strategy) === 'ICT_AMD_VP_CROWD') {
+        if (normalizeStrategyId(loadConfig().risk?.active_strategy) !== 'MERGE_SMC_PLUS_SHARK') {
             this.armedZoneTaps.clear();
             return;
         }
@@ -1741,7 +2029,7 @@ class StrategyScanner {
      */
     async checkSharkLiquiditySweeps() {
         if (!this.isRunning) return;
-        if (normalizeStrategyId(loadConfig().risk?.active_strategy) === 'ICT_AMD_VP_CROWD') return;
+        if (normalizeStrategyId(loadConfig().risk?.active_strategy) !== 'MERGE_SMC_PLUS_SHARK') return;
         const nowMs = Date.now();
         const expectedClosed5mStart = (Math.floor(nowMs / 300000) - 1) * 300000;
 
@@ -1886,8 +2174,8 @@ class StrategyScanner {
             this.logMessage(`⏭️ [STRATEGY CHANGED MID-SCAN - ${sym}] Discarded stale ${activeStrategy} result; active strategy is now ${liveStrategyNow}.`);
             return;
         }
-        const analysis = activeStrategy === 'ICT_AMD_VP_CROWD'
-            ? (mtf.bestSetup || mtf.intraday1h || mtf.scalp15m)
+        const analysis = (activeStrategy === 'ICT_AMD_VP_CROWD' || activeStrategy === 'SQUEEZE_SHARP_VWAP')
+            ? (mtf.bestSetup || mtf.scalp15m || mtf.intraday1h)
             : (mtf.scalp15m || mtf.bestSetup);
         if (!analysis || analysis.error) {
             this.logMessage(`[SCANNER - ${sym}] ${analysis ? analysis.message : 'No data'}`);
@@ -1948,11 +2236,19 @@ class StrategyScanner {
                     );
                     await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, 'ICT_AMD_VP_1H');
                 }
+            } else if (activeStrategy === 'SQUEEZE_SHARP_VWAP') {
+                if (analysis.candleTime && this.last15mSqueezeEvaluated.get(sym) !== analysis.candleTime) {
+                    this.last15mSqueezeEvaluated.set(sym, analysis.candleTime);
+                    this.logMessage(
+                        `⚡ [SQUEEZE+VWAP EXPANSION - ${sym}] ${analysis.targetZone.side} @ $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | ${analysis.simpleExplanation}`
+                    );
+                    await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, 'SQUEEZE_SHARP_15M');
+                }
             } else {
                 await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, 'SMC_OB_RETEST');
             }
         } else if (
-            activeStrategy !== 'ICT_AMD_VP_CROWD' &&
+            activeStrategy === 'MERGE_SMC_PLUS_SHARK' &&
             analysis.shark15mZone &&
             analysis.candleTime &&
             this.last15mSweepEvaluated.get(sym) !== analysis.candleTime &&
@@ -2039,12 +2335,14 @@ class StrategyScanner {
 
         const lastComboAt = this.lastComboTradeAt.get(cooldownKey) || 0;
 
+        const cooldownWindowMs = activeStrategy === 'SQUEEZE_SHARP_VWAP' ? (150 * 60 * 1000) : (45 * 60 * 1000);
+
         // Strict concurrency & cooldown deduplication (isolated per strategy)
         if (
             this.executingSymbols.has(sym) ||
             (prevExec && (nowMs - prevExec) < (12 * 60 * 60 * 1000)) ||
             (prevBaseExec && (nowMs - prevBaseExec) < (12 * 60 * 60 * 1000)) ||
-            (lastComboAt && (nowMs - lastComboAt) < (45 * 60 * 1000))
+            (lastComboAt && (nowMs - lastComboAt) < cooldownWindowMs)
         ) {
             return;
         }
@@ -2329,7 +2627,7 @@ class StrategyScanner {
                                 is_rejected: !isExecuted,
                                 status: isExecuted ? 'EXECUTED' : 'REJECTED',
                                 reject_reason: rejectReason,
-                                order_type: `Market (${actualLev}x • ${triggerSource === 'SHARK_SWEEP_15M' ? 'Shark Sweep 15M' : triggerSource === 'SHARK_SWEEP_5M' ? 'Shark Sweep 5M' : triggerSource === 'SMC_OB_RETEST' ? 'SMC OB Retest' : triggerSource === 'M5_CONFIRMED_CLOSE' ? '5M Confirmed Close' : 'Real-Time WS'})`,
+                                order_type: `Market (${actualLev}x • ${triggerSource === 'SHARK_SWEEP_15M' ? 'Shark Sweep 15M' : triggerSource === 'SHARK_SWEEP_5M' ? 'Shark Sweep 5M' : triggerSource === 'SMC_OB_RETEST' ? 'SMC OB Retest' : triggerSource === 'M5_CONFIRMED_CLOSE' ? '5M Confirmed Close' : triggerSource === 'ICT_AMD_VP_1H' ? 'ICT AMD+VP 1H' : triggerSource === 'SQUEEZE_SHARP_15M' ? 'Squeeze+VWAP 15M' : 'Real-Time WS'})`,
                                 order_id: finalOrderId || 'REJECTED',
                                 entry_time: new Date().toISOString()
                             });
@@ -2513,15 +2811,15 @@ class StrategyScanner {
 
         // Evaluate live ticks:
         // - MERGE_SMC_PLUS_SHARK: instant SMC OB retest execution + Stage 2 approaching alert
-        // - ICT_AMD_VP_CROWD: Stage 2 approaching alert only (execution remains strictly on 1H candle close)
-        const execFrames = activeStrategy === 'ICT_AMD_VP_CROWD'
-            ? [cached.bestSetup || cached.intraday1h || cached.scalp15m].filter(Boolean)
+        // - ICT_AMD_VP_CROWD & SQUEEZE_SHARP_VWAP: Stage 2 approaching alert only (execution strictly on closed bar)
+        const execFrames = activeStrategy === 'ICT_AMD_VP_CROWD' || activeStrategy === 'SQUEEZE_SHARP_VWAP'
+            ? [cached.bestSetup || cached.scalp15m || cached.intraday1h].filter(Boolean)
             : [cached.scalp15m].filter(Boolean);
         for (const tf of execFrames) {
             const z = tf.targetZone;
             if (!z) continue;
 
-            if (activeStrategy !== 'ICT_AMD_VP_CROWD' && tf.setupStatus === 'WAITING_FOR_RETEST') {
+            if (activeStrategy === 'MERGE_SMC_PLUS_SHARK' && tf.setupStatus === 'WAITING_FOR_RETEST') {
                 const liveOpen = tf.liveCandleOpen ?? tf.candleClose ?? livePrice;
                 const liveAtr = tf.atr14 || 0;
                 const isBearKnife = liveAtr > 0 && (liveOpen - livePrice) > (liveAtr * 1.4);
@@ -2542,7 +2840,9 @@ class StrategyScanner {
             // Trigger Stage 2 Approaching alert across all assets (isolated per strategy)
             const canWarnApproaching = activeStrategy === 'ICT_AMD_VP_CROWD'
                 ? tf.setupStatus === 'WATCHING_LIQUIDITY_POOL'
-                : tf.setupStatus === 'WAITING_FOR_RETEST';
+                : activeStrategy === 'SQUEEZE_SHARP_VWAP'
+                    ? tf.setupStatus === 'WATCHING_COMPRESSION_COIL'
+                    : tf.setupStatus === 'WAITING_FOR_RETEST';
             const dist = z.distancePct;
             if (canWarnApproaching && dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT) {
                 const zoneKey = `${activeStrategy}_${sym}_${z.side}_${z.entryLimit}_${z.sl}`;
@@ -2759,7 +3059,7 @@ class StrategyScanner {
         this.timer = setInterval(() => this.scanOnce(), this.intervalMs);
         this.m5CheckTimer = setInterval(() => {
             if (!this.isRunning) return;
-            if (normalizeStrategyId(loadConfig().risk?.active_strategy) === 'ICT_AMD_VP_CROWD') return;
+            if (normalizeStrategyId(loadConfig().risk?.active_strategy) !== 'MERGE_SMC_PLUS_SHARK') return;
             this.checkSharkLiquiditySweeps().catch(() => {});
         }, 15000);
         this.forexTimer = setInterval(() => this.pollForexQuotes().catch(() => {}), 20000);

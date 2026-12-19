@@ -45,6 +45,9 @@ function normalizeStrategyId(raw) {
     if (clean === 'ICT_AMD_VP_CROWD' || clean === 'ICT_AMD_VP' || clean === 'AMD_VP') {
         return 'ICT_AMD_VP_CROWD';
     }
+    if (clean === 'SQUEEZE_SHARP_VWAP' || clean === 'SQUEEZE_VWAP' || clean === 'SHARP_SQUEEZE' || clean === 'SQUEEZE') {
+        return 'SQUEEZE_SHARP_VWAP';
+    }
     return 'MERGE_SMC_PLUS_SHARK';
 }
 

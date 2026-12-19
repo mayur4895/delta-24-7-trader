@@ -383,7 +383,9 @@ function formatApproachingZoneMessage(setup) {
 
     const actionNote = setup.activeStrategy === 'ICT_AMD_VP_CROWD'
         ? 'Action: *Price is near 1H Liquidity Pool / Value Area. Auto-execution triggers on 1H candle close reclaim + Delta confirmation.*'
-        : 'Action: *Price is very close to entry zone. Prepare for execution or place resting limit order.*';
+        : setup.activeStrategy === 'SQUEEZE_SHARP_VWAP'
+            ? 'Action: *Price is near 15M Squeeze Box rim + VWAP alignment. Auto-execution triggers on 15M expansion candle close.*'
+            : 'Action: *Price is very close to entry zone. Prepare for execution or place resting limit order.*';
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
