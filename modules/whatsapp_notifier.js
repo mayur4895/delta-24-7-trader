@@ -216,7 +216,7 @@ function isWithinPreAlertExecutionWindow(activeStrategy, nowMs = Date.now()) {
     if (strat === 'ICT_AMD_VP_CROWD') {
         return (nowMs % 3600000) >= (55 * 60 * 1000);
     }
-    if (strat === 'SQUEEZE_SHARP_VWAP') {
+    if (strat === 'SQUEEZE_SHARP_VWAP' || strat === 'MASTER_VP_LIQ_FLOW') {
         return (nowMs % 900000) >= (13 * 60 * 1000);
     }
     return true;
@@ -425,7 +425,9 @@ function formatApproachingZoneMessage(setup) {
         ? 'Action: *Price is near 1H Liquidity Pool / Value Area. Auto-execution triggers on 1H candle close reclaim + Delta confirmation.*'
         : setup.activeStrategy === 'SQUEEZE_SHARP_VWAP'
             ? 'Action: *Price is near 15M Squeeze Box rim + VWAP alignment. Auto-execution triggers on 15M expansion candle close.*'
-            : 'Action: *Price is very close to entry zone. Prepare for execution or place resting limit order.*';
+            : setup.activeStrategy === 'MASTER_VP_LIQ_FLOW'
+                ? 'Action: *Price is near Volume Profile / Liquidation Squeeze rim + CVD confluence. Auto-execution triggers on 15M candle close.*'
+                : 'Action: *Price is very close to entry zone. Prepare for execution or place resting limit order.*';
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*

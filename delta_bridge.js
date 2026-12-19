@@ -48,6 +48,9 @@ function normalizeStrategyId(raw) {
     if (clean === 'SQUEEZE_SHARP_VWAP' || clean === 'SQUEEZE_VWAP' || clean === 'SHARP_SQUEEZE' || clean === 'SQUEEZE') {
         return 'SQUEEZE_SHARP_VWAP';
     }
+    if (clean === 'MASTER_VP_LIQ_FLOW' || clean === 'MASTER_FLOW' || clean === 'LIQ_VP_CVD' || clean === 'MASTER') {
+        return 'MASTER_VP_LIQ_FLOW';
+    }
     return 'MERGE_SMC_PLUS_SHARK';
 }
 
