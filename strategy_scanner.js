@@ -825,7 +825,7 @@ class StrategyScanner {
         const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : liveCandle.close;
 
         const st4 = this.computePureBosStructure4H(candles4h);
-        const vp = this.computeVolumeProfile(candles1h, closedIdx - 1, 72, 24);
+        const vp = this.computeVolumeProfile(candles1h, closedIdx - 1, 36, 24);
         const atrs = this.computeATR(candles1h, 14);
         const tr14 = atrs[closedIdx] || Math.abs(b.high - b.low);
 
@@ -1012,7 +1012,7 @@ class StrategyScanner {
         const deltaStr = `${dr >= 0 ? '+' : ''}${(dr * 100).toFixed(0)}%`;
         const simpleExplanation = targetZone && setupStatus === 'READY_FOR_EXECUTION'
             ? `ICT AMD+VP ${targetZone.side} Trigger: 4H BOS ${st4.bias} (Eq $${st4.eq.toFixed(2)}) | 1H Liquidity & VP (${vp.val}-${vp.vah}) swept with Crowd Trap & Delta ${deltaStr} reclaim.`
-            : `Zero-EMA ICT AMD+VP: 4H BOS ${st4.bias} (Eq $${st4.eq.toFixed(2)}) | 72H VP [VAL $${vp.val} • POC $${vp.poc} • VAH $${vp.vah}] | 20H Pool [$${swLo.toFixed(2)} - $${swHi.toFixed(2)}] | Last 1H Delta ${deltaStr}.`;
+            : `Zero-EMA ICT AMD+VP: 4H BOS ${st4.bias} (Eq $${st4.eq.toFixed(2)}) | 36H VP [VAL $${vp.val} • POC $${vp.poc} • VAH $${vp.vah}] | 20H Pool [$${swLo.toFixed(2)} - $${swHi.toFixed(2)}] | Last 1H Delta ${deltaStr}.`;
 
         const payload1H = {
             symbol: targetSymbol,
