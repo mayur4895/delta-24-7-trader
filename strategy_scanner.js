@@ -38,15 +38,15 @@ const {
     sendWhatsAppApproachingZoneAlert, 
     sendWhatsAppTradeAlert,
     sendWhatsAppForexAlert,
-    sendWhatsAppBreakevenAlert
+    sendWhatsAppBreakevenAlert,
+    getAssetProximityPct,
+    isWithinPreAlertExecutionWindow
 } = require('./modules/whatsapp_notifier');
 const {
     isForexAnalysisSymbol,
     fetchForexAnalysisCandles,
     fetchAllOandaQuotes
 } = require('./modules/forex_feed');
-
-const PROXIMITY_ALERT_PCT = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
 
 function isGoldOrSilverAsset(sym) {
     const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -2261,16 +2261,18 @@ class StrategyScanner {
             await this.processReadySignal(sym, analysis.shark15mZone, analysis.shark15mZone.entryLimit, 'SHARK_SWEEP_15M');
         } else if (analysis.targetZone) {
             const dist = analysis.targetZone.distancePct;
-            const isCloseToEntry = dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT;
+            const nowMs = Date.now();
+            const proxPct = getAssetProximityPct(sym);
+            const isCloseToEntry = dist !== null && dist !== undefined && Math.abs(dist) <= proxPct;
+            const canAlertWindow = isWithinPreAlertExecutionWindow(activeStrategy, nowMs);
             if (isNewBar || isCloseToEntry) {
                 this.logMessage(`[TARGET - ${sym}] [${analysis.targetZone.tradeCategory || '🎯 INTRADAY'}] ${analysis.targetZone.type}: $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | Distance: ${dist}%`);
             }
 
             const zoneKey = `${activeStrategy}_${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
-            const nowMs = Date.now();
 
-            // Stage 2 Approaching WhatsApp Pre-Alert (All assets including Gold & Silver when within PROXIMITY_ALERT_PCT)
-            if (isCloseToEntry) {
+            // Stage 2 Approaching WhatsApp Pre-Alert (Unified per-asset threshold + execution window across all strategies)
+            if (isCloseToEntry && canAlertWindow) {
                 const approachingKey = `${zoneKey}_APPROACHING`;
                 const lastAppr = this.alertedZones.get(approachingKey);
                 if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
@@ -2837,17 +2839,18 @@ class StrategyScanner {
                 }
             }
 
-            // Trigger Stage 2 Approaching alert across all assets (isolated per strategy)
+            // Trigger Stage 2 Approaching alert across all assets (isolated per strategy, tight per-asset distance + execution window)
             const canWarnApproaching = activeStrategy === 'ICT_AMD_VP_CROWD'
                 ? tf.setupStatus === 'WATCHING_LIQUIDITY_POOL'
                 : activeStrategy === 'SQUEEZE_SHARP_VWAP'
                     ? tf.setupStatus === 'WATCHING_COMPRESSION_COIL'
                     : tf.setupStatus === 'WAITING_FOR_RETEST';
             const dist = z.distancePct;
-            if (canWarnApproaching && dist !== null && dist !== undefined && Math.abs(dist) <= PROXIMITY_ALERT_PCT) {
+            const nowMs = Date.now();
+            const proxPct = getAssetProximityPct(sym);
+            if (canWarnApproaching && dist !== null && dist !== undefined && Math.abs(dist) <= proxPct && isWithinPreAlertExecutionWindow(activeStrategy, nowMs)) {
                 const zoneKey = `${activeStrategy}_${sym}_${z.side}_${z.entryLimit}_${z.sl}`;
                 const approachingKey = `${zoneKey}_APPROACHING`;
-                const nowMs = Date.now();
                 const lastAppr = this.alertedZones.get(approachingKey);
                 if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
                     this.alertedZones.set(approachingKey, nowMs);

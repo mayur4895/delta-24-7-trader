@@ -182,6 +182,48 @@ function isGoldOrSilverAsset(sym) {
     return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SLVONUSD';
 }
 
+const ASSET_PROXIMITY_PCT_MAP = {
+    BTCUSD: 0.04,
+    PAXGUSD: 0.05,
+    XAUUSD: 0.05,
+    GOLD: 0.05,
+    ETHUSD: 0.06,
+    SLVONUSD: 0.07,
+    XAGUSD: 0.07,
+    SILVER: 0.07,
+    XRPUSD: 0.08
+};
+
+/**
+ * Tight per-asset proximity threshold (%) according to each asset's unit price & spread,
+ * applied identically across all strategies so pre-alerts fire right before execution.
+ */
+function getAssetProximityPct(sym) {
+    if (process.env.PROXIMITY_ALERT_PCT !== undefined) {
+        const envVal = parseFloat(process.env.PROXIMITY_ALERT_PCT);
+        if (Number.isFinite(envVal) && envVal > 0) return envVal;
+    }
+    const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return ASSET_PROXIMITY_PCT_MAP[clean] || 0.08;
+}
+
+/**
+ * Ensures candle-close strategies only send pre-reminders right before candle close execution:
+ * - ICT_AMD_VP_CROWD (1H close): last 5 minutes of the hour
+ * - SQUEEZE_SHARP_VWAP (15M close): last 2 minutes of the 15M candle
+ * - MERGE_SMC_PLUS_SHARK (instant WS touch): anytime price reaches tight proximity
+ */
+function isWithinPreAlertExecutionWindow(activeStrategy, nowMs = Date.now()) {
+    const strat = String(activeStrategy || '').toUpperCase();
+    if (strat === 'ICT_AMD_VP_CROWD') {
+        return (nowMs % 3600000) >= (55 * 60 * 1000);
+    }
+    if (strat === 'SQUEEZE_SHARP_VWAP') {
+        return (nowMs % 900000) >= (13 * 60 * 1000);
+    }
+    return true;
+}
+
 function getForexLabelMeta(sym) {
     const clean = String(sym || '').toUpperCase().replace(/[^A-Z]/g, '');
     if (clean === 'XAUUSD') {
@@ -570,7 +612,7 @@ async function sendWhatsAppSetupFormingAlert(setupData) {
 }
 
 /**
- * Send Stage 2 Alert: Approaching Entry Zone (Price <= 0.05% from Entry)
+ * Send Stage 2 Alert: Approaching Entry Zone (Tight per-asset proximity & close to execution window)
  */
 async function sendWhatsAppApproachingZoneAlert(setupData) {
     if (!triggerSettings.enabled || !triggerSettings.stage2_approaching) {
@@ -579,10 +621,14 @@ async function sendWhatsAppApproachingZoneAlert(setupData) {
     if (isSwingDisabledPayload(setupData)) {
         return { skipped: true, reason: 'Swing alerts disabled' };
     }
-    const maxProx = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
+    const nowMs = Number.isFinite(Number(setupData.nowMs)) ? Number(setupData.nowMs) : Date.now();
+    if (setupData.activeStrategy && !isWithinPreAlertExecutionWindow(setupData.activeStrategy, nowMs)) {
+        return { skipped: true, reason: `Not yet inside close-to-execution candle window for ${setupData.activeStrategy}` };
+    }
+    const maxProx = getAssetProximityPct(setupData.symbol);
     const rawDist = setupData.distancePct !== undefined ? setupData.distancePct : setupData.distPct;
     if (rawDist !== undefined && rawDist !== null && Number.isFinite(Number(rawDist)) && Math.abs(Number(rawDist)) > maxProx) {
-        return { skipped: true, reason: `Price distance (${rawDist}%) exceeds proximity threshold (${maxProx}%)` };
+        return { skipped: true, reason: `Price distance (${rawDist}%) exceeds ${setupData.symbol} threshold (${maxProx}%)` };
     }
     const symbol = setupData.symbol || 'XRPUSD';
     const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
@@ -1043,5 +1089,7 @@ module.exports = {
     formatForexMessage,
     formatSetupFormingMessage,
     formatApproachingZoneMessage,
+    getAssetProximityPct,
+    isWithinPreAlertExecutionWindow,
     DEFAULT_RECIPIENTS
 };
