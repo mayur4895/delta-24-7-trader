@@ -50,14 +50,14 @@ const {
 
 function isGoldOrSilverAsset(sym) {
     const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SLVONUSD' || clean === 'GOLD' || clean === 'SILVER';
+    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'GOLD';
 }
 
 class StrategyScanner {
     constructor(options = {}) {
-        const defaultSyms = ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'SLVONUSD', 'XAUUSD', 'XAGUSD'];
+        const defaultSyms = ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'XAUUSD', 'XAGUSD'];
         const rawSymbols = options.symbols || (options.symbol ? [options.symbol] : (process.env.SCAN_SYMBOLS ? process.env.SCAN_SYMBOLS.split(',') : defaultSyms));
-        const normalized = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s && s !== 'SOLUSD');
+        const normalized = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s && s !== 'SOLUSD' && s !== 'SLVONUSD');
         if (!options.symbol && process.env.DISABLE_FOREX_ALERTS !== 'true') {
             for (const fx of ['XAUUSD', 'XAGUSD']) {
                 if (!normalized.includes(fx)) normalized.push(fx);
@@ -142,7 +142,7 @@ class StrategyScanner {
         return new Promise((resolve, reject) => {
             const deltaSymbol = symUpper === 'GOLD' || symUpper === 'XAU'
                 ? 'PAXGUSD'
-                : (symUpper === 'SILVER' || symUpper === 'SLV' ? 'SLVONUSD' : symUpper);
+                : symUpper;
             const now = Math.floor(Date.now() / 1000);
             const days = lookbackDays || (resolution === '240' ? 30 : (resolution === '60' ? 14 : (resolution === '5' ? 2 : 4)));
             const from = now - (days * 86400);
@@ -1097,7 +1097,7 @@ class StrategyScanner {
 
     /**
      * Strategy 3: 15M Volatility Squeeze + VWAP Sharp Expansion (Final_B)
-     * 1Y Backtest (BTC/ETH/XRP/PAXG/SLVON): 1,321 trades (~5/day w/ XAU+XAG alerts) | 46.1% WR | PF 1.11 | +76.8R | Chop: 47.4% WR (+24.8R)
+     * 1Y Backtest (BTC/ETH/XRP/PAXG): ~5/day w/ XAU+XAG alerts | Chop-safe runner trail
      */
     async analyzeSqueezeSharpVwapMultiTimeframe(targetSymbol = this.symbol) {
         const candles15m = await this.fetchDeltaCandles(targetSymbol, '15', 5);
@@ -2936,7 +2936,7 @@ class StrategyScanner {
     getStatus(symbol) {
         let baseStatus = this.latestStatus;
         if (symbol) {
-            const clean = symbol.toUpperCase().replace('GOLD', 'PAXGUSD').replace('SILVER', 'SLVONUSD');
+            const clean = symbol.toUpperCase().replace('GOLD', 'PAXGUSD');
             if (this.symbolStatuses.has(clean)) {
                 baseStatus = this.symbolStatuses.get(clean);
             }

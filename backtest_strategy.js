@@ -8,7 +8,7 @@
 
 const StrategyScanner = require('./strategy_scanner');
 
-const SYMBOLS = ['PAXGUSD', 'SLVONUSD', 'XRPUSD', 'BTCUSD', 'ETHUSD'];
+const SYMBOLS = ['PAXGUSD', 'XRPUSD', 'BTCUSD', 'ETHUSD'];
 const TIMEFRAMES = [
     { resolution: '15', label: '15M', lookbackDays: 14 },
     { resolution: '60', label: '1H', lookbackDays: 30 },

@@ -16,9 +16,9 @@ console.log('=============================================================\n');
 
 // 1. Load system configuration
 const config = loadConfig();
-const DEFAULT_SYMBOLS = ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'SLVONUSD', 'XAUUSD', 'XAGUSD'];
+const DEFAULT_SYMBOLS = ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'XAUUSD', 'XAGUSD'];
 const rawSymbols = process.env.SCAN_SYMBOLS ? process.env.SCAN_SYMBOLS.split(',') : DEFAULT_SYMBOLS;
-const baseSymbols = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s && s !== 'SOLUSD');
+const baseSymbols = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s && s !== 'SOLUSD' && s !== 'SLVONUSD');
 const symbols = [...new Set([...baseSymbols, ...(process.env.DISABLE_FOREX_ALERTS === 'true' ? [] : ['XAUUSD', 'XAGUSD'])])];
 const scanIntervalSeconds = parseInt(process.env.SCAN_INTERVAL_SECONDS || '60', 10);
 

@@ -179,7 +179,7 @@ function isForexAssetSymbol(sym) {
 
 function isGoldOrSilverAsset(sym) {
     const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SLVONUSD';
+    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD';
 }
 
 const ASSET_PROXIMITY_PCT_MAP = {
@@ -188,9 +188,7 @@ const ASSET_PROXIMITY_PCT_MAP = {
     XAUUSD: 0.05,
     GOLD: 0.05,
     ETHUSD: 0.06,
-    SLVONUSD: 0.07,
     XAGUSD: 0.07,
-    SILVER: 0.07,
     XRPUSD: 0.08
 };
 
@@ -985,14 +983,13 @@ async function sendTestWhatsAppAlert(customSymbol = 'PAXGUSD') {
     }
 
     const isGold = clean.includes('PAXG') || clean.includes('GOLD');
-    const isSilver = clean.includes('SLV');
     const testTrade = {
-        symbol: isGold ? '🪙 Gold (PAXGUSD)' : isSilver ? '🥈 Silver (SLVONUSD)' : clean || 'Ripple (XRPUSD)',
+        symbol: isGold ? '🪙 Gold (PAXGUSD)' : clean || 'Ripple (XRPUSD)',
         side: 'BUY',
         direction: 'LONG',
-        entry_price: isGold ? 3727.4 : isSilver ? 41.93 : 0.9008,
-        stop_loss: isGold ? 3715.2 : isSilver ? 41.65 : 0.8889,
-        take_profit: isGold ? 3764.0 : isSilver ? 42.77 : 0.9365,
+        entry_price: isGold ? 3727.4 : 0.9008,
+        stop_loss: isGold ? 3715.2 : 0.8889,
+        take_profit: isGold ? 3764.0 : 0.9365,
         rrr: '1:3',
         capital_risk_percent: '5%',
         order_type: 'Market'
