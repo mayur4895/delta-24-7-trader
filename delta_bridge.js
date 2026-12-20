@@ -42,16 +42,17 @@ let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persis
 
 function normalizeStrategyId(raw) {
     const clean = String(raw || '').trim().toUpperCase();
-    if (clean === 'ICT_AMD_VP_CROWD' || clean === 'ICT_AMD_VP' || clean === 'AMD_VP') {
-        return 'ICT_AMD_VP_CROWD';
+    if (
+        clean === 'PURE_LIQ_SWEEP_15M' ||
+        clean === 'LIQ_SWEEP_15M' ||
+        clean === 'LIQ_SWEEP' ||
+        clean === 'ICT_AMD_VP_CROWD' ||
+        clean === 'ICT_AMD_VP' ||
+        clean === 'AMD_VP'
+    ) {
+        return 'PURE_LIQ_SWEEP_15M';
     }
-    if (clean === 'SQUEEZE_SHARP_VWAP' || clean === 'SQUEEZE_VWAP' || clean === 'SHARP_SQUEEZE' || clean === 'SQUEEZE') {
-        return 'SQUEEZE_SHARP_VWAP';
-    }
-    if (clean === 'MASTER_VP_LIQ_FLOW' || clean === 'MASTER_FLOW' || clean === 'LIQ_VP_CVD' || clean === 'MASTER') {
-        return 'MASTER_VP_LIQ_FLOW';
-    }
-    return 'MERGE_SMC_PLUS_SHARK';
+    return 'PURE_SHARP_COIL_15M';
 }
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
@@ -880,11 +881,11 @@ async function cancelDeltaOrder(config, orderId, productId) {
     });
 }
 
-async function editDeltaOrderPrice(config, { orderId, productId, stopPrice, limitPrice }) {
+async function editDeltaOrderPrice(config, { orderId, productId, stopPrice, limitPrice, size }) {
     if (!config.delta.api_key || !config.delta.api_secret) {
         return { success: false, error: 'MISSING_API_CREDENTIALS' };
     }
-    if (!orderId || !productId || (!stopPrice && !limitPrice)) {
+    if (!orderId || !productId || (!stopPrice && !limitPrice && !size)) {
         return { success: false, error: 'MISSING_PARAMETERS' };
     }
 
@@ -900,6 +901,9 @@ async function editDeltaOrderPrice(config, { orderId, productId, stopPrice, limi
         }
         if (limitPrice && Number(limitPrice) > 0) {
             payload.limit_price = String(limitPrice);
+        }
+        if (size && Number(size) >= 1) {
+            payload.size = Math.round(Number(size));
         }
         const bodyStr = JSON.stringify(payload);
         const signature = createDeltaSignature(config.delta.api_secret, 'PUT', timestamp, pathStr, '', bodyStr);
@@ -3989,6 +3993,7 @@ module.exports = {
     fetchDeltaPositions,
     fetchDeltaOrders,
     cancelDeltaOrder,
+    sendDeltaOrder,
     editDeltaStopLossOrder: editDeltaOrderPrice,
     editDeltaTakeProfitOrder: editDeltaOrderPrice,
     calculateAdaptiveLeverage,

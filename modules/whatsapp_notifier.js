@@ -213,10 +213,7 @@ function getAssetProximityPct(sym) {
  */
 function isWithinPreAlertExecutionWindow(activeStrategy, nowMs = Date.now()) {
     const strat = String(activeStrategy || '').toUpperCase();
-    if (strat === 'ICT_AMD_VP_CROWD') {
-        return (nowMs % 3600000) >= (55 * 60 * 1000);
-    }
-    if (strat === 'SQUEEZE_SHARP_VWAP' || strat === 'MASTER_VP_LIQ_FLOW') {
+    if (strat === 'PURE_SHARP_COIL_15M' || strat === 'PURE_LIQ_SWEEP_15M') {
         return (nowMs % 900000) >= (13 * 60 * 1000);
     }
     return true;
@@ -421,13 +418,9 @@ function formatApproachingZoneMessage(setup) {
         hour12: true 
     }) + ' IST';
 
-    const actionNote = setup.activeStrategy === 'ICT_AMD_VP_CROWD'
-        ? 'Action: *Price is near 1H Liquidity Pool / Value Area. Auto-execution triggers on 1H candle close reclaim + Delta confirmation.*'
-        : setup.activeStrategy === 'SQUEEZE_SHARP_VWAP'
-            ? 'Action: *Price is near 15M Squeeze Box rim + VWAP alignment. Auto-execution triggers on 15M expansion candle close.*'
-            : setup.activeStrategy === 'MASTER_VP_LIQ_FLOW'
-                ? 'Action: *Price is near Volume Profile / Liquidation Squeeze rim + CVD confluence. Auto-execution triggers on 15M candle close.*'
-                : 'Action: *Price is very close to entry zone. Prepare for execution or place resting limit order.*';
+    const actionNote = setup.activeStrategy === 'PURE_LIQ_SWEEP_15M'
+        ? 'Action: *Price is near 15M Liquidity Sweep + 48H POC reclaim zone. Auto-execution triggers on 15M candle close (1:2 Book + 1:3 TP).*'
+        : 'Action: *Price is near 15M Sharp Coil rim + 48H POC zone. Auto-execution triggers on 15M candle close (1:2 Book + 1:3 TP).*';
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
@@ -972,8 +965,8 @@ async function sendTestWhatsAppAlert(customSymbol = 'PAXGUSD') {
                 symbol: clean,
                 side: 'BUY',
                 direction: 'LONG',
-                tradeCategory: '⚡ SCALPING',
-                expectedDuration: '~15 to 45 Minutes',
+                tradeCategory: '🎯 INTRADAY',
+                expectedDuration: '~1 to 6 Hours',
                 entry_price: isGoldFx ? 3670.5 : 44.14,
                 stop_loss: isGoldFx ? 3662.2 : 43.92,
                 take_profit: isGoldFx ? 3695.4 : 44.8,
