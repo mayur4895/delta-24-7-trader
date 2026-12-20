@@ -85,6 +85,7 @@ class StrategyScanner {
         this.last15mMasterEvaluated = new Map(); // symbol -> closed 15M candle time already checked
         this.last15mPureSharpEvaluated = new Map(); // symbol -> closed 15M bar checked for PURE_SHARP_COIL_15M
         this.last15mPureSweepEvaluated = new Map(); // symbol -> closed 15M bar checked for PURE_LIQ_SWEEP_15M
+        this.last15mPureSdEvaluated = new Map(); // symbol -> closed 15M bar checked for PURE_SUPPLY_DEMAND_15M
         this.lastComboTradeAt = new Map(); // symbol -> timestamp of last strategy execution
         this.executingSymbols = new Set(); // concurrency lock per symbol during live WS ticks
         this.m5CheckTimer = null;
@@ -2332,12 +2333,418 @@ class StrategyScanner {
     }
 
     /**
-     * Multi-Timeframe Institutional Engine (Pure Zero-Indicator 15M Strategies Only):
-     * Routes cleanly between Strategy #1 (PURE_SHARP_COIL_15M) and Strategy #2 (PURE_LIQ_SWEEP_15M).
+     * Pure Zero-Indicator Intraday Strategy #3: PURE_SUPPLY_DEMAND_15M
+     * - Simple, clean Supply & Demand only (NO trendlines, NO order block CHoCH/BOS, NO indicators)
+     * - Fresh 15M & 1H Supply/Demand zones (1-2 candle resting base + explosive departure >= 1.35x)
+     * - Plus 24H/48H VAL (Demand) & VAH (Supply) value boundaries aligned with 30H Mid & 48H POC
+     * - Enters on 15M retest + rejection close (Dr >= +-0.25), 1:2 partial book (>1 lot) -> 1:3 TP
+     */
+    async analyzePureSupplyDemandMultiTimeframe(targetSymbol = this.symbol) {
+        const candles15m = await this.fetchDeltaCandles(targetSymbol, '15', 5);
+        if (!Array.isArray(candles15m) || candles15m.length < 215) {
+            return {
+                symbol: targetSymbol,
+                error: 'INSUFFICIENT_DATA',
+                message: `Need 215+ 15M candles for Pure Supply & Demand; got ${candles15m?.length || 0}`
+            };
+        }
+
+        const closedIdx = candles15m.length - 2;
+        const b = candles15m[closedIdx];
+        const p1 = candles15m[closedIdx - 1];
+        const liveCandle = candles15m[candles15m.length - 1];
+        const wsTickPrice = this.livePrices ? this.livePrices.get(targetSymbol.toUpperCase()) : null;
+        const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : liveCandle.close;
+
+        // Build clean 1H candles from 15M history for HTF fresh Supply/Demand zones
+        const c60 = [];
+        const c60EndMap = new Array(closedIdx + 1).fill(-1);
+        for (let k = 0; k <= closedIdx; k++) {
+            const bar = candles15m[k];
+            const t60 = Math.floor(bar.time / 3600000) * 3600000;
+            if (!c60.length || c60[c60.length - 1].time !== t60) {
+                c60.push({ time: t60, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume || 0 });
+            } else {
+                const last = c60[c60.length - 1];
+                last.high = Math.max(last.high, bar.high);
+                last.low = Math.min(last.low, bar.low);
+                last.close = bar.close;
+                last.volume += (bar.volume || 0);
+            }
+        }
+        let p60 = 0;
+        for (let k = 0; k <= closedIdx; k++) {
+            const tEnd = candles15m[k].time + 900000;
+            while (p60 + 1 < c60.length && c60[p60 + 1].time + 3600000 <= tEnd) p60++;
+            if (c60[p60] && c60[p60].time + 3600000 <= tEnd) c60EndMap[k] = p60;
+        }
+
+        const zones = [];
+        const h1Zones = [];
+        let lastH1Added = -1;
+        const scanStart = Math.max(25, closedIdx - 200);
+
+        for (let idx = scanStart; idx <= closedIdx; idx++) {
+            const cb = candles15m[idx];
+            const cp1 = candles15m[idx - 1];
+            const cp2 = candles15m[idx - 2];
+            const med = this.computeMedianCandleRange(candles15m, idx, 20);
+            if (!(med > 0)) continue;
+
+            let aVol = 0;
+            for (let k = Math.max(0, idx - 20); k < idx; k++) aVol += (candles15m[k].volume || 0);
+            aVol /= 20;
+
+            const idx60 = c60EndMap[idx];
+            if (idx60 >= 25 && idx60 !== lastH1Added) {
+                lastH1Added = idx60;
+                const hB = c60[idx60];
+                const hP1 = c60[idx60 - 1];
+                const hMed = this.computeMedianCandleRange(c60, idx60, 20);
+                let hAvgV = 0;
+                for (let k = Math.max(0, idx60 - 20); k < idx60; k++) hAvgV += (c60[k].volume || 0);
+                hAvgV /= 20;
+                const hP1B = Math.abs(hP1.close - hP1.open);
+                const hP1R = Math.max(hP1.high - hP1.low, 1e-9);
+                const hBB = Math.abs(hB.close - hB.open);
+                const hBR = Math.max(hB.high - hB.low, 1e-9);
+                const hDr = this.computeBarDeltaRatio(hB);
+                if (hMed > 0 && hP1B <= hMed * 0.85 && hP1R <= hMed * 1.45 && hBB >= hMed * 1.30 && (hBB / hBR) >= 0.52 && (hAvgV <= 0 || (hB.volume || 0) >= hAvgV * 1.15)) {
+                    if (hB.close > hB.open && hB.close > hP1.high && hDr >= 0.25) {
+                        h1Zones.push({ side: 'BUY', top: hP1.high, bot: Math.min(hP1.low, hB.low), createdIdx: idx, fresh: true, ageMax: 192, origin: '1H Demand' });
+                    } else if (hB.close < hB.open && hB.close < hP1.low && hDr <= -0.25) {
+                        h1Zones.push({ side: 'SELL', top: Math.max(hP1.high, hB.high), bot: hP1.low, createdIdx: idx, fresh: true, ageMax: 192, origin: '1H Supply' });
+                    }
+                    if (h1Zones.length > 20) h1Zones.shift();
+                }
+            }
+
+            const p1B = Math.abs(cp1.close - cp1.open);
+            const p1R = Math.max(cp1.high - cp1.low, 1e-9);
+            const bB = Math.abs(cb.close - cb.open);
+            const bR = Math.max(cb.high - cb.low, 1e-9);
+            const isSmall1 = p1B <= med * 0.75 && p1R <= med * 1.35;
+            const b2Hi = Math.max(cp1.high, cp2.high);
+            const b2Lo = Math.min(cp1.low, cp2.low);
+            const b2BodyMax = Math.max(p1B, Math.abs(cp2.close - cp2.open));
+            const isSmall2 = !isSmall1 && b2BodyMax <= med * 0.85 && (b2Hi - b2Lo) <= med * 1.75;
+            const isStrongDep = bB >= med * 1.35 && (bB / bR) >= 0.52 && (aVol <= 0 || (cb.volume || 0) >= aVol * 1.10);
+
+            if ((isSmall1 || isSmall2) && isStrongDep) {
+                const baseHi = isSmall1 ? cp1.high : b2Hi;
+                const baseLo = isSmall1 ? cp1.low : b2Lo;
+                const depDr = this.computeBarDeltaRatio(cb);
+                if (cb.close > cb.open && cb.close > baseHi && depDr >= 0.25) {
+                    const zBot = Math.min(baseLo, cb.low);
+                    if (baseHi > zBot) zones.push({ side: 'BUY', top: baseHi, bot: zBot, createdIdx: idx, fresh: true, ageMax: 72, origin: '15M Demand' });
+                } else if (cb.close < cb.open && cb.close < baseLo && depDr <= -0.25) {
+                    const zTop = Math.max(baseHi, cb.high);
+                    if (zTop > baseLo) zones.push({ side: 'SELL', top: zTop, bot: baseLo, createdIdx: idx, fresh: true, ageMax: 72, origin: '15M Supply' });
+                }
+                if (zones.length > 35) zones.shift();
+            }
+
+            // Retire broken, expired, or previously-mitigated zones before final bar evaluation
+            for (const list of [zones, h1Zones]) {
+                for (const z of list) {
+                    if (!z.fresh || z.createdIdx >= idx - 1) continue;
+                    if (idx - z.createdIdx > z.ageMax) { z.fresh = false; continue; }
+                    if (z.side === 'BUY' && cp1.close < z.bot) z.fresh = false;
+                    else if (z.side === 'SELL' && cp1.close > z.top) z.fresh = false;
+                    else if (idx < closedIdx) {
+                        const tapPrev = z.side === 'BUY' ? (cp1.low <= z.top && cp1.low >= z.bot * 0.996) : (cp1.high >= z.bot && cp1.high <= z.top * 1.004);
+                        const tapPast = z.side === 'BUY' ? (cb.low <= z.top && cb.low >= z.bot * 0.996) : (cb.high >= z.bot && cb.high <= z.top * 1.004);
+                        if (tapPast && !tapPrev) z.fresh = false;
+                    }
+                }
+            }
+        }
+
+        const dIst = new Date(b.time + 19800000);
+        const minsIst = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
+        const inDeadZone = minsIst >= 180 && minsIst < 330;
+
+        const medRng = this.computeMedianCandleRange(candles15m, closedIdx, 20);
+        const vp = this.computeVolumeProfile(candles15m, closedIdx - 1, 96, 24);
+        const vpBig = this.computeVolumeProfile(candles15m, closedIdx - 1, 192, 24);
+
+        let hi120 = -Infinity;
+        let lo120 = Infinity;
+        for (let k = Math.max(0, closedIdx - 120); k < closedIdx; k++) {
+            if (candles15m[k].high > hi120) hi120 = candles15m[k].high;
+            if (candles15m[k].low < lo120) lo120 = candles15m[k].low;
+        }
+        const mid120 = (hi120 + lo120) / 2;
+
+        let avgVol = 0;
+        for (let k = Math.max(0, closedIdx - 20); k < closedIdx; k++) avgVol += (candles15m[k].volume || 0);
+        avgVol /= 20;
+
+        const bRng = Math.max(b.high - b.low, 1e-9);
+        const lw = (Math.min(b.open, b.close) - b.low) / bRng;
+        const uw = (b.high - Math.max(b.open, b.close)) / bRng;
+        const dr = this.computeBarDeltaRatio(b);
+        const volOk = avgVol <= 0 || (b.volume || 0) >= avgVol * 0.85;
+
+        const bias = vpBig
+            ? (b.close > mid120 && b.close > vpBig.poc ? 'BULLISH' : (b.close < mid120 && b.close < vpBig.poc ? 'BEARISH' : 'NEUTRAL'))
+            : (b.close > mid120 ? 'BULLISH' : (b.close < mid120 ? 'BEARISH' : 'NEUTRAL'));
+
+        const MIN_SL_PCT = 0.015;
+        const targetRrr = 3.0;
+        let targetZone = null;
+        let setupStatus = 'NO_DISPLACEMENT_ZONE';
+        let setupStatusLabel = inDeadZone
+            ? '⏸️ DEAD-ZONE PAUSED (03:00–05:30 IST Fakeout Filter)'
+            : '⚪ PURE S&D: TRACKING FRESH DEMAND/SUPPLY ZONES & VAL/VAH';
+        let entryOrigin = '';
+
+        const combinedZones = [...h1Zones, ...zones];
+        if (!inDeadZone && bias !== 'NEUTRAL') {
+            for (let zIdx = combinedZones.length - 1; zIdx >= 0; zIdx--) {
+                const z = combinedZones[zIdx];
+                if (!z.fresh || z.createdIdx >= closedIdx - 1) continue;
+                const tappedNow = z.side === 'BUY' ? (b.low <= z.top && b.low >= z.bot * 0.996) : (b.high >= z.bot && b.high <= z.top * 1.004);
+                const tappedPrev = z.side === 'BUY' ? (p1.low <= z.top && p1.low >= z.bot * 0.996) : (p1.high >= z.bot && p1.high <= z.top * 1.004);
+                if (!tappedNow && !tappedPrev) continue;
+
+                if (z.side === 'BUY' && bias === 'BULLISH' && b.close > z.top && (b.close > b.open || lw >= 0.35) && dr >= 0.25 && volOk) {
+                    const fill = parseFloat(b.close.toFixed(4));
+                    const rawSl = Math.min(b.low, z.bot) - medRng * 0.35;
+                    const sl = parseFloat(Math.max(fill * 0.9805, Math.min(rawSl, fill * (1 - MIN_SL_PCT))).toFixed(4));
+                    const riskDist = fill - sl;
+                    const riskPct = (riskDist / fill) * 100;
+                    if (riskDist > 0 && riskPct <= 1.95) {
+                        const tp = parseFloat((fill + riskDist * targetRrr).toFixed(4));
+                        setupStatus = 'READY_FOR_EXECUTION';
+                        entryOrigin = z.origin;
+                        setupStatusLabel = `🟩 PURE DEMAND LONG: ${z.origin.toUpperCase()} RETEST`;
+                        targetZone = {
+                            type: 'DEMAND',
+                            side: 'BUY',
+                            top: parseFloat(z.top.toFixed(4)),
+                            bottom: parseFloat(z.bot.toFixed(4)),
+                            entryLimit: fill,
+                            sl,
+                            tp,
+                            riskDist: parseFloat(riskDist.toFixed(4)),
+                            rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
+                            riskPct: parseFloat(riskPct.toFixed(2)),
+                            tradeCategory: '🎯 INTRADAY',
+                            expectedDuration: '~1 to 6 Hours',
+                            timeframe: '15M',
+                            strategyTag: 'PURE_SUPPLY_DEMAND_15M',
+                            rrr: '1:3 (1:2 Book >1 Lot)',
+                            rrrNum: targetRrr,
+                            rrrLabel: '1:3',
+                            distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
+                            distancePct: parseFloat((((currentPrice - fill) / currentPrice) * 100).toFixed(2))
+                        };
+                        break;
+                    }
+                } else if (z.side === 'SELL' && bias === 'BEARISH' && b.close < z.bot && (b.close < b.open || uw >= 0.35) && dr <= -0.25 && volOk) {
+                    const fill = parseFloat(b.close.toFixed(4));
+                    const rawSl = Math.max(b.high, z.top) + medRng * 0.35;
+                    const sl = parseFloat(Math.min(fill * 1.0195, Math.max(rawSl, fill * (1 + MIN_SL_PCT))).toFixed(4));
+                    const riskDist = sl - fill;
+                    const riskPct = (riskDist / fill) * 100;
+                    if (riskDist > 0 && riskPct <= 1.95) {
+                        const tp = parseFloat((fill - riskDist * targetRrr).toFixed(4));
+                        setupStatus = 'READY_FOR_EXECUTION';
+                        entryOrigin = z.origin;
+                        setupStatusLabel = `🟥 PURE SUPPLY SHORT: ${z.origin.toUpperCase()} RETEST`;
+                        targetZone = {
+                            type: 'SUPPLY',
+                            side: 'SELL',
+                            top: parseFloat(z.top.toFixed(4)),
+                            bottom: parseFloat(z.bot.toFixed(4)),
+                            entryLimit: fill,
+                            sl,
+                            tp,
+                            riskDist: parseFloat(riskDist.toFixed(4)),
+                            rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
+                            riskPct: parseFloat(riskPct.toFixed(2)),
+                            tradeCategory: '🎯 INTRADAY',
+                            expectedDuration: '~1 to 6 Hours',
+                            timeframe: '15M',
+                            strategyTag: 'PURE_SUPPLY_DEMAND_15M',
+                            rrr: '1:3 (1:2 Book >1 Lot)',
+                            rrrNum: targetRrr,
+                            rrrLabel: '1:3',
+                            distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
+                            distancePct: parseFloat((((fill - currentPrice) / currentPrice) * 100).toFixed(2))
+                        };
+                        break;
+                    }
+                }
+            }
+
+            if (!targetZone && vp && vpBig) {
+                const lwLo = Math.min(b.low, p1.low);
+                const lwHi = Math.max(b.high, p1.high);
+                const valLvl = Math.abs(b.close - vpBig.val) < Math.abs(b.close - vp.val) ? vpBig.val : vp.val;
+                const vahLvl = Math.abs(b.close - vpBig.vah) < Math.abs(b.close - vp.vah) ? vpBig.vah : vp.vah;
+                const valVolOk = avgVol <= 0 || (b.volume || 0) >= avgVol * 1.05;
+
+                const buyVal = bias === 'BULLISH' && lwLo <= valLvl * 1.001 && b.close > valLvl && b.close > b.open && lw >= 0.25 && dr >= 0.25 && valVolOk;
+                const sellVah = bias === 'BEARISH' && lwHi >= vahLvl * 0.999 && b.close < vahLvl && b.close < b.open && uw >= 0.25 && dr <= -0.25 && valVolOk;
+
+                if (buyVal || sellVah) {
+                    const side = buyVal ? 'BUY' : 'SELL';
+                    const fill = parseFloat(b.close.toFixed(4));
+                    const sl = side === 'BUY'
+                        ? parseFloat(Math.max(fill * 0.9805, Math.min(lwLo - medRng * 0.4, fill * (1 - MIN_SL_PCT))).toFixed(4))
+                        : parseFloat(Math.min(fill * 1.0195, Math.max(lwHi + medRng * 0.4, fill * (1 + MIN_SL_PCT))).toFixed(4));
+                    const riskDist = side === 'BUY' ? (fill - sl) : (sl - fill);
+                    const riskPct = (riskDist / fill) * 100;
+                    if (riskDist > 0 && riskPct <= 1.95) {
+                        const tp = parseFloat((side === 'BUY' ? fill + riskDist * targetRrr : fill - riskDist * targetRrr).toFixed(4));
+                        setupStatus = 'READY_FOR_EXECUTION';
+                        entryOrigin = buyVal ? 'VAL Demand' : 'VAH Supply';
+                        setupStatusLabel = buyVal
+                            ? `🟩 PURE DEMAND LONG: VALUE AREA (VAL) BOUNCE`
+                            : `🟥 PURE SUPPLY SHORT: VALUE AREA (VAH) REJECT`;
+                        targetZone = {
+                            type: side === 'BUY' ? 'DEMAND' : 'SUPPLY',
+                            side,
+                            top: side === 'BUY' ? fill : parseFloat(lwHi.toFixed(4)),
+                            bottom: side === 'BUY' ? parseFloat(lwLo.toFixed(4)) : fill,
+                            entryLimit: fill,
+                            sl,
+                            tp,
+                            riskDist: parseFloat(riskDist.toFixed(4)),
+                            rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
+                            riskPct: parseFloat(riskPct.toFixed(2)),
+                            tradeCategory: '🎯 INTRADAY',
+                            expectedDuration: '~1 to 6 Hours',
+                            timeframe: '15M',
+                            strategyTag: 'PURE_SUPPLY_DEMAND_15M',
+                            rrr: '1:3 (1:2 Book >1 Lot)',
+                            rrrNum: targetRrr,
+                            rrrLabel: '1:3',
+                            distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
+                            distancePct: parseFloat((((side === 'BUY' ? currentPrice - fill : fill - currentPrice) / currentPrice) * 100).toFixed(2))
+                        };
+                    }
+                }
+            }
+
+            if (!targetZone) {
+                const candidates = [];
+                for (const z of combinedZones) {
+                    if (!z.fresh) continue;
+                    if (bias === 'BULLISH' && z.side === 'BUY') {
+                        candidates.push({ entry: z.top, slBound: z.bot, label: z.origin });
+                    } else if (bias === 'BEARISH' && z.side === 'SELL') {
+                        candidates.push({ entry: z.bot, slBound: z.top, label: z.origin });
+                    }
+                }
+                if (vp && vpBig) {
+                    if (bias === 'BULLISH') {
+                        const vLvl = Math.abs(currentPrice - vpBig.val) < Math.abs(currentPrice - vp.val) ? vpBig.val : vp.val;
+                        candidates.push({ entry: vLvl, slBound: vLvl * (1 - MIN_SL_PCT), label: 'VAL Demand' });
+                    } else {
+                        const vLvl = Math.abs(currentPrice - vpBig.vah) < Math.abs(currentPrice - vp.vah) ? vpBig.vah : vp.vah;
+                        candidates.push({ entry: vLvl, slBound: vLvl * (1 + MIN_SL_PCT), label: 'VAH Supply' });
+                    }
+                }
+                candidates.sort((a, c) => Math.abs(currentPrice - a.entry) - Math.abs(currentPrice - c.entry));
+                const bestCand = candidates[0];
+                if (bestCand && bestCand.entry > 0) {
+                    const entryPx = parseFloat(bestCand.entry.toFixed(4));
+                    const slPrev = bias === 'BULLISH'
+                        ? parseFloat(Math.max(entryPx * 0.9805, Math.min(bestCand.slBound - medRng * 0.35, entryPx * (1 - MIN_SL_PCT))).toFixed(4))
+                        : parseFloat(Math.min(entryPx * 1.0195, Math.max(bestCand.slBound + medRng * 0.35, entryPx * (1 + MIN_SL_PCT))).toFixed(4));
+                    const rDist = Math.abs(entryPx - slPrev);
+                    setupStatus = 'WATCHING_SUPPLY_DEMAND';
+                    setupStatusLabel = `⏳ WATCHING NEAREST ${bestCand.label.toUpperCase()} ($${entryPx})`;
+                    targetZone = {
+                        type: bias === 'BULLISH' ? 'DEMAND' : 'SUPPLY',
+                        side: bias === 'BULLISH' ? 'BUY' : 'SELL',
+                        top: bias === 'BULLISH' ? entryPx : slPrev,
+                        bottom: bias === 'BULLISH' ? slPrev : entryPx,
+                        entryLimit: entryPx,
+                        sl: slPrev,
+                        tp: parseFloat((bias === 'BULLISH' ? entryPx + rDist * targetRrr : entryPx - rDist * targetRrr).toFixed(4)),
+                        riskDist: parseFloat(rDist.toFixed(4)),
+                        rewardDist: parseFloat((rDist * targetRrr).toFixed(4)),
+                        riskPct: parseFloat(((rDist / entryPx) * 100).toFixed(2)),
+                        tradeCategory: '🎯 INTRADAY',
+                        expectedDuration: '~1 to 6 Hours',
+                        timeframe: '15M',
+                        strategyTag: 'PURE_SUPPLY_DEMAND_15M',
+                        rrr: '1:3 (1:2 Book >1 Lot)',
+                        rrrNum: targetRrr,
+                        rrrLabel: '1:3',
+                        distanceUsd: parseFloat(Math.abs(currentPrice - entryPx).toFixed(4)),
+                        distancePct: parseFloat((((bias === 'BULLISH' ? currentPrice - entryPx : entryPx - currentPrice) / currentPrice) * 100).toFixed(2))
+                    };
+                }
+            }
+        }
+
+        const isForex = isForexAnalysisSymbol(targetSymbol);
+        const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(targetSymbol.toUpperCase()) || null) : null;
+        const deltaStr = `${dr >= 0 ? '+' : ''}${(dr * 100).toFixed(0)}%`;
+        const pocTxt = vpBig ? `$${vpBig.poc.toFixed(2)}` : 'N/A';
+        const simpleExplanation = inDeadZone
+            ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
+            : targetZone && setupStatus === 'READY_FOR_EXECUTION'
+                ? `Pure S&D 15M ${targetZone.side}: ${entryOrigin} Retest + ${deltaStr} Delta | 30H Mid $${mid120.toFixed(2)} | 48H POC ${pocTxt}.`
+                : `Pure S&D 15M (No Indicators): ${zones.filter(z => z.fresh).length} 15M & ${h1Zones.filter(z => z.fresh).length} 1H Fresh Zones | 30H Mid $${mid120.toFixed(2)} | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
+
+        const payload15M = {
+            symbol: targetSymbol,
+            activeStrategy: 'PURE_SUPPLY_DEMAND_15M',
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            timeframe: '15M',
+            resolution: '15',
+            livePrice: currentPrice,
+            liveCandleOpen: liveCandle.open,
+            candleClose: b.close,
+            candleTime: new Date(b.time).toISOString(),
+            trend: bias,
+            trendConfluence: bias === 'BULLISH' ? 'BUY_ONLY' : bias === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT',
+            ema4h: parseFloat(mid120.toFixed(4)),
+            ema200: vpBig ? parseFloat(vpBig.poc.toFixed(4)) : parseFloat(mid120.toFixed(4)),
+            atr14: parseFloat(medRng.toFixed(4)),
+            barDeltaRatio: parseFloat(dr.toFixed(3)),
+            setupBuilt: setupStatus === 'READY_FOR_EXECUTION',
+            setupStatus,
+            setupStatusLabel,
+            targetZone,
+            tradeCategory: '🎯 INTRADAY',
+            expectedDuration: '~1 to 6 Hours',
+            simpleExplanation,
+            analysisTime: new Date().toISOString()
+        };
+
+        return {
+            symbol: targetSymbol,
+            activeStrategy: 'PURE_SUPPLY_DEMAND_15M',
+            livePrice: currentPrice,
+            trend: bias,
+            macro4hTrend: bias,
+            scalp15m: payload15M,
+            intraday1h: payload15M,
+            swing4h: null,
+            bestSetup: payload15M,
+            analysisTime: new Date().toISOString()
+        };
+    }
+
+    /**
+     * Multi-Timeframe Institutional Engine (Pure Zero-Indicator 15M Strategies):
+     * Routes cleanly between PURE_SHARP_COIL_15M, PURE_LIQ_SWEEP_15M, and PURE_SUPPLY_DEMAND_15M.
      */
     async analyzeMultiTimeframe(targetSymbol = this.symbol) {
         try {
             const activeStrategy = normalizeStrategyId(loadConfig().risk?.active_strategy);
+            if (activeStrategy === 'PURE_SUPPLY_DEMAND_15M') {
+                return await this.analyzePureSupplyDemandMultiTimeframe(targetSymbol);
+            }
             if (activeStrategy === 'PURE_LIQ_SWEEP_15M') {
                 return await this.analyzePureLiqSweepMultiTimeframe(targetSymbol);
             }
@@ -2570,7 +2977,7 @@ class StrategyScanner {
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
-            } else if (multiStepEnabled && (activeStrategy === 'PURE_SHARP_COIL_15M' || activeStrategy === 'PURE_LIQ_SWEEP_15M')) {
+            } else if (multiStepEnabled && (activeStrategy === 'PURE_SHARP_COIL_15M' || activeStrategy === 'PURE_LIQ_SWEEP_15M' || activeStrategy === 'PURE_SUPPLY_DEMAND_15M')) {
                 // Intraday 1:2 Partial Profit Booking (>1 lot) + 1:3 Target Runner:
                 // - At +1.35R -> Lock SL to +0.25R Risk-Free BE
                 // - At +2.00R (1:2 complete): if >1 lot, book 50% lots via reduce-only market & lock SL to +1.00R for remaining lots to 1:3
@@ -3263,7 +3670,15 @@ class StrategyScanner {
         }
 
         if (analysis.setupStatus === 'READY_FOR_EXECUTION' && analysis.targetZone) {
-            if (activeStrategy === 'PURE_LIQ_SWEEP_15M') {
+            if (activeStrategy === 'PURE_SUPPLY_DEMAND_15M') {
+                if (analysis.candleTime && this.last15mPureSdEvaluated.get(sym) !== analysis.candleTime) {
+                    this.last15mPureSdEvaluated.set(sym, analysis.candleTime);
+                    this.logMessage(
+                        `🟩 [PURE SUPPLY & DEMAND 15M - ${sym}] ${analysis.targetZone.side} @ $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | ${analysis.simpleExplanation}`
+                    );
+                    await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, 'PURE_SUPPLY_DEMAND_15M');
+                }
+            } else if (activeStrategy === 'PURE_LIQ_SWEEP_15M') {
                 if (analysis.candleTime && this.last15mPureSweepEvaluated.get(sym) !== analysis.candleTime) {
                     this.last15mPureSweepEvaluated.set(sym, analysis.candleTime);
                     this.logMessage(
@@ -3853,9 +4268,11 @@ class StrategyScanner {
             if (!z) continue;
 
             // Trigger Stage 2 Approaching alert across all assets (isolated per strategy, tight per-asset distance + execution window)
-            const canWarnApproaching = activeStrategy === 'PURE_LIQ_SWEEP_15M'
-                ? tf.setupStatus === 'WATCHING_LIQUIDITY_POOL'
-                : tf.setupStatus === 'WATCHING_COMPRESSION_COIL';
+            const canWarnApproaching = activeStrategy === 'PURE_SUPPLY_DEMAND_15M'
+                ? tf.setupStatus === 'WATCHING_SUPPLY_DEMAND'
+                : activeStrategy === 'PURE_LIQ_SWEEP_15M'
+                    ? tf.setupStatus === 'WATCHING_LIQUIDITY_POOL'
+                    : tf.setupStatus === 'WATCHING_COMPRESSION_COIL';
             const dist = z.distancePct;
             const nowMs = Date.now();
             const proxPct = getAssetProximityPct(sym);

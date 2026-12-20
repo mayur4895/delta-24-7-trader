@@ -43,6 +43,14 @@ let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persis
 function normalizeStrategyId(raw) {
     const clean = String(raw || '').trim().toUpperCase();
     if (
+        clean === 'PURE_SUPPLY_DEMAND_15M' ||
+        clean === 'SUPPLY_DEMAND_15M' ||
+        clean === 'PURE_SD_15M' ||
+        clean === 'SUPPLY_DEMAND'
+    ) {
+        return 'PURE_SUPPLY_DEMAND_15M';
+    }
+    if (
         clean === 'PURE_LIQ_SWEEP_15M' ||
         clean === 'LIQ_SWEEP_15M' ||
         clean === 'LIQ_SWEEP' ||
