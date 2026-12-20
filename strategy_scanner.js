@@ -2382,6 +2382,7 @@ class StrategyScanner {
         const zones = [];
         const h1Zones = [];
         let lastH1Added = -1;
+        let sdControl = 'NEUTRAL';
         const scanStart = Math.max(25, closedIdx - 200);
 
         for (let idx = scanStart; idx <= closedIdx; idx++) {
@@ -2412,8 +2413,10 @@ class StrategyScanner {
                 if (hMed > 0 && hP1B <= hMed * 0.85 && hP1R <= hMed * 1.45 && hBB >= hMed * 1.30 && (hBB / hBR) >= 0.52 && (hAvgV <= 0 || (hB.volume || 0) >= hAvgV * 1.15)) {
                     if (hB.close > hB.open && hB.close > hP1.high && hDr >= 0.25) {
                         h1Zones.push({ side: 'BUY', top: hP1.high, bot: Math.min(hP1.low, hB.low), createdIdx: idx, fresh: true, ageMax: 192, origin: '1H Demand' });
+                        sdControl = 'BULLISH';
                     } else if (hB.close < hB.open && hB.close < hP1.low && hDr <= -0.25) {
                         h1Zones.push({ side: 'SELL', top: Math.max(hP1.high, hB.high), bot: hP1.low, createdIdx: idx, fresh: true, ageMax: 192, origin: '1H Supply' });
+                        sdControl = 'BEARISH';
                     }
                     if (h1Zones.length > 20) h1Zones.shift();
                 }
@@ -2437,9 +2440,11 @@ class StrategyScanner {
                 if (cb.close > cb.open && cb.close > baseHi && depDr >= 0.25) {
                     const zBot = Math.min(baseLo, cb.low);
                     if (baseHi > zBot) zones.push({ side: 'BUY', top: baseHi, bot: zBot, createdIdx: idx, fresh: true, ageMax: 72, origin: '15M Demand' });
+                    sdControl = 'BULLISH';
                 } else if (cb.close < cb.open && cb.close < baseLo && depDr <= -0.25) {
                     const zTop = Math.max(baseHi, cb.high);
                     if (zTop > baseLo) zones.push({ side: 'SELL', top: zTop, bot: baseLo, createdIdx: idx, fresh: true, ageMax: 72, origin: '15M Supply' });
+                    sdControl = 'BEARISH';
                 }
                 if (zones.length > 35) zones.shift();
             }
@@ -2470,11 +2475,18 @@ class StrategyScanner {
 
         let hi120 = -Infinity;
         let lo120 = Infinity;
+        let hi48 = -Infinity;
+        let lo48 = Infinity;
         for (let k = Math.max(0, closedIdx - 120); k < closedIdx; k++) {
             if (candles15m[k].high > hi120) hi120 = candles15m[k].high;
             if (candles15m[k].low < lo120) lo120 = candles15m[k].low;
+            if (k >= closedIdx - 48) {
+                if (candles15m[k].high > hi48) hi48 = candles15m[k].high;
+                if (candles15m[k].low < lo48) lo48 = candles15m[k].low;
+            }
         }
         const mid120 = (hi120 + lo120) / 2;
+        const mid48 = (hi48 + lo48) / 2;
 
         let avgVol = 0;
         for (let k = Math.max(0, closedIdx - 20); k < closedIdx; k++) avgVol += (candles15m[k].volume || 0);
@@ -2486,9 +2498,15 @@ class StrategyScanner {
         const dr = this.computeBarDeltaRatio(b);
         const volOk = avgVol <= 0 || (b.volume || 0) >= avgVol * 0.85;
 
-        const bias = vpBig
-            ? (b.close > mid120 && b.close > vpBig.poc ? 'BULLISH' : (b.close < mid120 && b.close < vpBig.poc ? 'BEARISH' : 'NEUTRAL'))
-            : (b.close > mid120 ? 'BULLISH' : (b.close < mid120 ? 'BEARISH' : 'NEUTRAL'));
+        const mainBull = b.close > mid120 && (!vpBig || b.close > vpBig.poc);
+        const mainBear = b.close < mid120 && (!vpBig || b.close < vpBig.poc);
+        const shiftBull = b.close > mid48 && (!vp || b.close > vp.poc) && sdControl === 'BULLISH';
+        const shiftBear = b.close < mid48 && (!vp || b.close < vp.poc) && sdControl === 'BEARISH';
+        const bias = (mainBull || shiftBull) && !mainBear
+            ? 'BULLISH'
+            : (mainBear || shiftBear) && !mainBull
+                ? 'BEARISH'
+                : 'NEUTRAL';
 
         const MIN_SL_PCT = 0.015;
         const targetRrr = 3.0;
@@ -2687,11 +2705,12 @@ class StrategyScanner {
         const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(targetSymbol.toUpperCase()) || null) : null;
         const deltaStr = `${dr >= 0 ? '+' : ''}${(dr * 100).toFixed(0)}%`;
         const pocTxt = vpBig ? `$${vpBig.poc.toFixed(2)}` : 'N/A';
+        const ctrlTag = (bias === 'BULLISH' && !mainBull) || (bias === 'BEARISH' && !mainBear) ? 'Recent Shift' : 'Main';
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
             : targetZone && setupStatus === 'READY_FOR_EXECUTION'
-                ? `Pure S&D 15M ${targetZone.side}: ${entryOrigin} Retest + ${deltaStr} Delta | 30H Mid $${mid120.toFixed(2)} | 48H POC ${pocTxt}.`
-                : `Pure S&D 15M (No Indicators): ${zones.filter(z => z.fresh).length} 15M & ${h1Zones.filter(z => z.fresh).length} 1H Fresh Zones | 30H Mid $${mid120.toFixed(2)} | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
+                ? `Pure S&D 15M ${targetZone.side} (${ctrlTag}): ${entryOrigin} Retest + ${deltaStr} Delta | 12H Mid $${mid48.toFixed(2)} | 48H POC ${pocTxt}.`
+                : `Pure S&D 15M (${ctrlTag}): ${zones.filter(z => z.fresh).length} 15M & ${h1Zones.filter(z => z.fresh).length} 1H Fresh Zones | 12H Mid $${mid48.toFixed(2)} | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
 
         const payload15M = {
             symbol: targetSymbol,
