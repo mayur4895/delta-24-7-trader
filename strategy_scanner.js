@@ -1800,6 +1800,19 @@ class StrategyScanner {
             b.high < p1.high && p1.high < p2.high && b.close < b.open && b.close < Math.min(p1.low, p2.low) &&
             dr <= -0.50 && cvdNow < cvd6Ago && cvd1Ago < cvd6Ago;
 
+        // Path E (Nearest Recent Behavior): When outer 16-bar coil is wide/far (>0.75%), use tight 6-bar micro-coil near 24H/48H POC
+        const outerDistPx = bias === 'BULLISH' ? Math.abs(hh16 - p1.close) / p1.close : Math.abs(p1.close - ll16) / p1.close;
+        const outerFarS1 = !isCoil || outerDistPx > 0.0075;
+        const tightLocal6 = medRng > 0 && (hi6 - lo6) <= medRng * 2.6;
+        const nearPocLocal = vp && vpBig && Math.min(Math.abs(b.close - vp.poc), Math.abs(b.close - vpBig.poc)) / b.close <= 0.004;
+        const noPriorBeforeE = noPriorPath && !buyPre && !sellPre;
+        const buyNear = noPriorBeforeE && outerFarS1 && tightLocal6 && nearPocLocal && bias === 'BULLISH' &&
+            b.close > hi6 && body >= medRng * 0.7 && body <= medRng * 2.0 && bodyPct >= 0.52 &&
+            volRatio >= 1.20 && dr >= 0.50 && cvdNow > cvd6Ago;
+        const sellNear = noPriorBeforeE && outerFarS1 && tightLocal6 && nearPocLocal && bias === 'BEARISH' &&
+            b.close < lo6 && body >= medRng * 0.7 && body <= medRng * 2.0 && bodyPct >= 0.52 &&
+            volRatio >= 1.20 && dr <= -0.50 && cvdNow < cvd6Ago;
+
         const MIN_SL_PCT = 0.015;
         const targetRrr = 3.0;
         let targetZone = null;
@@ -1944,24 +1957,66 @@ class StrategyScanner {
                     distancePct: parseFloat((((side === 'BUY' ? currentPrice - fill : fill - currentPrice) / currentPrice) * 100).toFixed(2))
                 };
             }
+        } else if (buyNear || sellNear) {
+            const side = buyNear ? 'BUY' : 'SELL';
+            const fill = parseFloat(b.close.toFixed(4));
+            const sl = side === 'BUY'
+                ? parseFloat(Math.max(fill * 0.9805, Math.min(lo6 - medRng * 0.3, fill * (1 - MIN_SL_PCT))).toFixed(4))
+                : parseFloat(Math.min(fill * 1.0195, Math.max(hi6 + medRng * 0.3, fill * (1 + MIN_SL_PCT))).toFixed(4));
+            const riskDist = side === 'BUY' ? (fill - sl) : (sl - fill);
+            const riskPct = (riskDist / fill) * 100;
+            if (riskDist > 0 && riskPct <= 1.95) {
+                const tp = parseFloat((side === 'BUY' ? fill + riskDist * targetRrr : fill - riskDist * targetRrr).toFixed(4));
+                setupStatus = 'READY_FOR_EXECUTION';
+                setupStatusLabel = `⚡ NEAREST MICRO COIL ${side === 'BUY' ? 'LONG' : 'SHORT'}: RECENT 6-BAR + POC`;
+                targetZone = {
+                    type: side === 'BUY' ? 'DEMAND' : 'SUPPLY',
+                    side,
+                    top: side === 'BUY' ? fill : parseFloat(hi6.toFixed(4)),
+                    bottom: side === 'BUY' ? parseFloat(lo6.toFixed(4)) : fill,
+                    entryLimit: fill,
+                    sl,
+                    tp,
+                    riskDist: parseFloat(riskDist.toFixed(4)),
+                    rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
+                    riskPct: parseFloat(riskPct.toFixed(2)),
+                    tradeCategory: '🎯 INTRADAY',
+                    expectedDuration: '~1 to 6 Hours',
+                    timeframe: '15M',
+                    strategyTag: 'PURE_SHARP_COIL_15M',
+                    rrr: '1:3 (1:2 Book >1 Lot)',
+                    rrrNum: targetRrr,
+                    rrrLabel: '1:3',
+                    distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
+                    distancePct: parseFloat((((side === 'BUY' ? currentPrice - fill : fill - currentPrice) / currentPrice) * 100).toFixed(2))
+                };
+            }
         }
 
         if (!targetZone && !inDeadZone && bias !== 'NEUTRAL') {
-            const rim = flagRim ? parseFloat(flagRim.rim.toFixed(4)) : parseFloat((bias === 'BULLISH' ? hh16 : ll16).toFixed(4));
+            const outerRim = bias === 'BULLISH' ? hh16 : ll16;
+            const outerDistCurr = Math.abs(outerRim - currentPrice) / currentPrice;
+            const localRim = bias === 'BULLISH' ? hi6 : lo6;
+            const useNearRim = !flagRim && outerDistCurr > 0.0075 && Number.isFinite(localRim) && (Math.abs(localRim - currentPrice) / currentPrice) < outerDistCurr;
+            const rim = flagRim
+                ? parseFloat(flagRim.rim.toFixed(4))
+                : parseFloat((useNearRim ? localRim : outerRim).toFixed(4));
             const slPrev = flagRim
                 ? (bias === 'BULLISH'
                     ? parseFloat(Math.max(rim * 0.9805, Math.min(flagRim.slBound, rim * (1 - MIN_SL_PCT))).toFixed(4))
                     : parseFloat(Math.min(rim * 1.0195, Math.max(flagRim.slBound, rim * (1 + MIN_SL_PCT))).toFixed(4)))
                 : (bias === 'BULLISH'
-                    ? parseFloat(Math.max(rim * 0.9805, Math.min(ll16, rim * (1 - MIN_SL_PCT))).toFixed(4))
-                    : parseFloat(Math.min(rim * 1.0195, Math.max(hh16, rim * (1 + MIN_SL_PCT))).toFixed(4)));
+                    ? parseFloat(Math.max(rim * 0.9805, Math.min(useNearRim ? lo6 : ll16, rim * (1 - MIN_SL_PCT))).toFixed(4))
+                    : parseFloat(Math.min(rim * 1.0195, Math.max(useNearRim ? hi6 : hh16, rim * (1 + MIN_SL_PCT))).toFixed(4)));
             const rDist = Math.abs(rim - slPrev);
             setupStatus = 'WATCHING_COMPRESSION_COIL';
             setupStatusLabel = flagRim
                 ? `🟡 POST-IMPULSE FLAG ARMED: WATCHING ${bias === 'BULLISH' ? 'UPWARD' : 'DOWNWARD'} 15M CONTINUATION`
-                : isCoil
-                    ? `🟡 PURE COIL ARMED: WATCHING ${bias === 'BULLISH' ? 'UPWARD' : 'DOWNWARD'} 15M SHARP EXPANSION`
-                    : `⏳ WATCHING 15M ${bias === 'BULLISH' ? 'HH16 BREAK / POC' : 'LL16 BREAK / POC'}`;
+                : useNearRim
+                    ? `⚡ NEAREST 6-BAR RANGE ARMED: WATCHING ${bias === 'BULLISH' ? 'UPWARD' : 'DOWNWARD'} MICRO EXPANSION`
+                    : isCoil
+                        ? `🟡 PURE COIL ARMED: WATCHING ${bias === 'BULLISH' ? 'UPWARD' : 'DOWNWARD'} 15M SHARP EXPANSION`
+                        : `⏳ WATCHING 15M ${bias === 'BULLISH' ? 'HH16 BREAK / POC' : 'LL16 BREAK / POC'}`;
             targetZone = {
                 type: bias === 'BULLISH' ? 'DEMAND' : 'SUPPLY',
                 side: bias === 'BULLISH' ? 'BUY' : 'SELL',
@@ -1992,7 +2047,7 @@ class StrategyScanner {
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Zero-indicator 15M scanner waiting for liquid session.'
             : targetZone && setupStatus === 'READY_FOR_EXECUTION'
-                ? `Pure Sharp 15M ${targetZone.side}: ${buyPre || sellPre ? 'Pre-Impulse Coil Squeeze + CVD Lead' : (buyFlag || sellFlag ? 'Post-Impulse Tight Flag Continuation' : (buySwp || sellSwp ? 'POC Liquidity Sweep + CVD' : 'Tight Coil Sharp Breakout'))} | Mid $${mid120.toFixed(2)} | 48H POC ${pocTxt} | Delta ${deltaStr}.`
+                ? `Pure Sharp 15M ${targetZone.side}: ${buyNear || sellNear ? 'Nearest 6-Bar Micro Coil + POC' : (buyPre || sellPre ? 'Pre-Impulse Coil Squeeze + CVD Lead' : (buyFlag || sellFlag ? 'Post-Impulse Tight Flag Continuation' : (buySwp || sellSwp ? 'POC Liquidity Sweep + CVD' : 'Tight Coil Sharp Breakout')))} | Mid $${mid120.toFixed(2)} | 48H POC ${pocTxt} | Delta ${deltaStr}.`
                 : `Pure Sharp 15M (No Indicators): Box [$${ll16.toFixed(2)}-$${hh16.toFixed(2)}] (${flagRim ? 'POST-IMPULSE FLAG' : (isCoil ? 'COILED' : 'WIDE')}) | 30H Mid $${mid120.toFixed(2)} | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
 
         const payload15M = {
@@ -2082,11 +2137,28 @@ class StrategyScanner {
             if (candles15m[k].high > swHi) swHi = candles15m[k].high;
         }
 
+        let recLo = Infinity;
+        let recHi = -Infinity;
+        let recLoIdx = closedIdx - 2;
+        let recHiIdx = closedIdx - 2;
+        for (let k = Math.max(0, closedIdx - 6); k <= closedIdx - 2; k++) {
+            if (candles15m[k].low < recLo) { recLo = candles15m[k].low; recLoIdx = k; }
+            if (candles15m[k].high > recHi) { recHi = candles15m[k].high; recHiIdx = k; }
+        }
+
         let avgVol = 0;
         for (let k = Math.max(0, closedIdx - 20); k < closedIdx; k++) {
             avgVol += (candles15m[k].volume || 0);
         }
         avgVol /= 20;
+
+        let cvdNow2 = 0, cvdRecLo = 0, cvdRecHi = 0, cum2 = 0;
+        for (let k = Math.max(0, closedIdx - 20); k <= closedIdx; k++) {
+            cum2 += this.computeBarDeltaRatio(candles15m[k]) * (candles15m[k].volume || 1);
+            if (k === recLoIdx) cvdRecLo = cum2;
+            if (k === recHiIdx) cvdRecHi = cum2;
+            if (k === closedIdx) cvdNow2 = cum2;
+        }
 
         const body = Math.abs(b.close - b.open);
         const rng = Math.max(b.high - b.low, 1e-9);
@@ -2111,6 +2183,19 @@ class StrategyScanner {
             b.close < b.open && uw >= 0.22 && dr <= -0.20 &&
             swVol >= 1.10 && body <= medRng * 1.8;
 
+        // Nearest Recent-Pool Sweep (when 14-bar pool is >0.75% far): use recent 6-bar swing | 48H POC
+        const poolDistS2 = bias === 'BULLISH' ? Math.abs(p1.close - swLo) / p1.close : Math.abs(swHi - p1.close) / p1.close;
+        const nearPoolLo = vpBig ? Math.max(recLo, vpBig.poc) : recLo;
+        const nearPoolHi = vpBig ? Math.min(recHi, vpBig.poc) : recHi;
+        const buyNearSwp = !inDeadZone && !buySwp && !sellSwp && vpBig && bias === 'BULLISH' &&
+            poolDistS2 > 0.0075 && sweepLo < nearPoolLo && b.close > nearPoolLo &&
+            b.close > b.open && lw >= 0.25 && dr >= 0.28 &&
+            swVol >= 1.15 && body <= medRng * 1.8 && cvdNow2 > cvdRecLo;
+        const sellNearSwp = !inDeadZone && !buySwp && !sellSwp && vpBig && bias === 'BEARISH' &&
+            poolDistS2 > 0.0075 && sweepHi > nearPoolHi && b.close < nearPoolHi &&
+            b.close < b.open && uw >= 0.25 && dr <= -0.28 &&
+            swVol >= 1.15 && body <= medRng * 1.8 && cvdNow2 < cvdRecHi;
+
         const MIN_SL_PCT = 0.015;
         const targetRrr = 3.0;
         let targetZone = null;
@@ -2119,8 +2204,8 @@ class StrategyScanner {
             ? '⏸️ DEAD-ZONE PAUSED (03:00–05:30 IST Fakeout Filter)'
             : '⚪ PURE LIQ SWEEP: TRACKING 14-BAR POOLS & 48H POC';
 
-        if (buySwp || sellSwp) {
-            const side = buySwp ? 'BUY' : 'SELL';
+        if (buySwp || sellSwp || buyNearSwp || sellNearSwp) {
+            const side = (buySwp || buyNearSwp) ? 'BUY' : 'SELL';
             const fill = parseFloat(b.close.toFixed(4));
             const sl = side === 'BUY'
                 ? parseFloat(Math.max(fill * 0.9805, Math.min(sweepLo - medRng * 0.5, fill * (1 - MIN_SL_PCT))).toFixed(4))
@@ -2130,7 +2215,9 @@ class StrategyScanner {
             if (riskDist > 0 && riskPct <= 1.95) {
                 const tp = parseFloat((side === 'BUY' ? fill + riskDist * targetRrr : fill - riskDist * targetRrr).toFixed(4));
                 setupStatus = 'READY_FOR_EXECUTION';
-                setupStatusLabel = `🎯 PURE LIQ SWEEP ${side === 'BUY' ? 'LONG' : 'SHORT'}: STOP-HUNT RECLAIM`;
+                setupStatusLabel = (buyNearSwp || sellNearSwp)
+                    ? `⚡ NEAREST LIQ SWEEP ${side === 'BUY' ? 'LONG' : 'SHORT'}: 6-BAR / 48H POC RECLAIM`
+                    : `🎯 PURE LIQ SWEEP ${side === 'BUY' ? 'LONG' : 'SHORT'}: STOP-HUNT RECLAIM`;
                 targetZone = {
                     type: side === 'BUY' ? 'DEMAND' : 'SUPPLY',
                     side,
@@ -2156,13 +2243,19 @@ class StrategyScanner {
         }
 
         if (!targetZone && !inDeadZone && bias !== 'NEUTRAL') {
-            const pool = parseFloat((bias === 'BULLISH' ? swLo : swHi).toFixed(4));
+            const outerPool = bias === 'BULLISH' ? swLo : swHi;
+            const outerPoolDist = Math.abs(currentPrice - outerPool) / currentPrice;
+            const candNearPool = bias === 'BULLISH' ? nearPoolLo : nearPoolHi;
+            const useNearPool = outerPoolDist > 0.0075 && Number.isFinite(candNearPool) && (Math.abs(currentPrice - candNearPool) / currentPrice) < outerPoolDist;
+            const pool = parseFloat((useNearPool ? candNearPool : outerPool).toFixed(4));
             const slPrev = bias === 'BULLISH'
                 ? parseFloat((pool * (1 - MIN_SL_PCT)).toFixed(4))
                 : parseFloat((pool * (1 + MIN_SL_PCT)).toFixed(4));
             const rDist = Math.abs(pool - slPrev);
             setupStatus = 'WATCHING_LIQUIDITY_POOL';
-            setupStatusLabel = `⏳ WATCHING 15M ${bias === 'BULLISH' ? 'SSL SWEEP' : 'BSL SWEEP'} + 48H POC`;
+            setupStatusLabel = useNearPool
+                ? `⚡ NEAREST LIQUIDITY POOL: WATCHING 6-BAR / 48H POC ${bias === 'BULLISH' ? 'RECLAIM' : 'REJECT'}`
+                : `⏳ WATCHING 15M ${bias === 'BULLISH' ? 'SSL SWEEP' : 'BSL SWEEP'} + 48H POC`;
             targetZone = {
                 type: bias === 'BULLISH' ? 'DEMAND' : 'SUPPLY',
                 side: bias === 'BULLISH' ? 'BUY' : 'SELL',
