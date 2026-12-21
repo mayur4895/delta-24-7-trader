@@ -567,39 +567,82 @@ const maxExchangeLeverage = {
     'GOLD': 50
 };
 
-function calculateAdaptiveLeverage(notionalValue, accountBalance, requestedLeverage = 10, symbol = 'BTCUSD') {
+function evaluateLiquidationGuard({
+    entryPrice,
+    stopLoss,
+    side = 'BUY',
+    lotSize = 1,
+    multiplier = 1,
+    leverage = 10,
+    availableBalance = 0
+}) {
+    const entry = Number(entryPrice || 0);
+    const sl = Number(stopLoss || 0);
+    const lots = Math.max(1, Number(lotSize || 1));
+    const mult = Number(multiplier || 1);
+    const lev = Math.max(1, Number(leverage || 1));
+    const bal = Number(availableBalance || 0);
+    const liqBufferPct = 0.006; // 0.6% maintenance margin + taker fee safety buffer
+
+    const slPct = entry > 0 && sl > 0 ? Math.abs(entry - sl) / entry : 0;
+    const maxSafeLeverage = slPct > 0 ? Math.max(1, Math.floor(1 / (slPct + liqBufferPct))) : 100;
+    const estLiqDistPct = Math.max(0, (1 / lev) - liqBufferPct);
+    const isSell = String(side || 'BUY').toUpperCase() === 'SELL' || String(side || '').toUpperCase() === 'SHORT';
+    const estLiqPrice = entry > 0
+        ? parseFloat((isSell ? entry * (1 + estLiqDistPct) : entry * (1 - estLiqDistPct)).toFixed(4))
+        : null;
+    const dollarRisk1R = entry > 0 && sl > 0 ? lots * Math.abs(entry - sl) * mult : 0;
+
+    const slBeyondLiq = slPct > 0 && slPct >= estLiqDistPct;
+    const riskExceedsWallet = bal > 0 && dollarRisk1R > (bal * 0.85);
+
+    return {
+        slPct,
+        liqBufferPct,
+        maxSafeLeverage,
+        estLiqDistPct,
+        estLiqPrice,
+        dollarRisk1R,
+        slBeyondLiq,
+        riskExceedsWallet,
+        unsafe: slBeyondLiq || riskExceedsWallet
+    };
+}
+
+function calculateAdaptiveLeverage(notionalValue, accountBalance, requestedLeverage = 10, symbol = 'BTCUSD', maxSafeLeverage = null) {
     const cleanSym = (symbol || 'BTCUSD').toUpperCase().replace('XAUUSD', 'PAXGUSD').replace('GOLD', 'PAXGUSD');
     const exchangeLimit = maxExchangeLeverage[cleanSym] || 50;
+    const effectiveLimit = (maxSafeLeverage && maxSafeLeverage > 0)
+        ? Math.min(exchangeLimit, maxSafeLeverage)
+        : exchangeLimit;
 
-    // Rule 1: If 1 lot can fit without exceeding 50x leverage, max leverage is strictly 50x
+    // Rule 1: If 1 lot can fit within safe leverage steps <= 50x, prefer lowest step keeping margin <= 90% balance
     const standardSteps = [10, 15, 20, 25, 30, 40, 50];
     let startIdx = standardSteps.findIndex(l => l >= (requestedLeverage || 10));
     if (startIdx === -1) startIdx = 0;
 
     for (let i = startIdx; i < standardSteps.length; i++) {
         const lev = standardSteps[i];
-        if (lev > exchangeLimit) break;
+        if (lev > effectiveLimit) break;
         const reqMargin = notionalValue / lev;
         if (accountBalance > 0 && reqMargin <= (accountBalance * 0.90)) {
             return lev;
         }
     }
 
-    // Rule 2: If 1 lot CANNOT fit within 50x (e.g. BTC with small balance),
-    // and higher leverage is available on Delta Exchange (e.g. 75x, 100x),
-    // take the higher leverage so 1 lot can execute
-    if (exchangeLimit > 50) {
-        const highSteps = [75, 100];
-        for (const lev of highSteps) {
-            if (lev > exchangeLimit) break;
-            const reqMargin = notionalValue / lev;
-            if (accountBalance > 0 && reqMargin <= accountBalance) {
-                return lev;
-            }
+    // Rule 2: Step up within safe leverage limit (or 75x/100x ONLY when SL is tight enough to stay inside liquidation)
+    const upperSteps = [];
+    if (effectiveLimit < 75 && effectiveLimit > 0) upperSteps.push(effectiveLimit);
+    if (effectiveLimit >= 75) upperSteps.push(75);
+    if (effectiveLimit >= 100) upperSteps.push(100);
+    for (const lev of upperSteps) {
+        const reqMargin = notionalValue / lev;
+        if (accountBalance > 0 && reqMargin <= accountBalance) {
+            return lev;
         }
     }
 
-    return Math.min(exchangeLimit, 100);
+    return Math.min(effectiveLimit, 100);
 }
 
 function setDeltaProductLeverage(host, productId, leverage, config) {
@@ -1117,22 +1160,52 @@ async function handleTradeSignal(signalData, accountOverride = null) {
     }
 
     const notionalValue = lotSize * entryPrice * multiplier;
-    
-    // Automatically calculate adaptive leverage if capital is low
+    const preGuard = evaluateLiquidationGuard({
+        entryPrice,
+        stopLoss,
+        side: filterResult.trade_details.side,
+        lotSize,
+        multiplier,
+        leverage,
+        availableBalance: clientBalance
+    });
+
+    // Hybrid Option 4: Cap leverage below safe liquidation ceiling, then adapt within safe limit
+    const originalLev = leverage;
+    if (leverage > preGuard.maxSafeLeverage) {
+        leverage = preGuard.maxSafeLeverage;
+    }
+
     let adaptiveInfo = null;
     if (clientBalance > 0 && (notionalValue / leverage) > (clientBalance * 0.90)) {
-        const originalLev = leverage;
-        leverage = calculateAdaptiveLeverage(notionalValue, clientBalance, originalLev, signalData.symbol || 'BTCUSD');
+        leverage = calculateAdaptiveLeverage(
+            notionalValue,
+            clientBalance,
+            Math.min(originalLev, preGuard.maxSafeLeverage),
+            signalData.symbol || 'BTCUSD',
+            preGuard.maxSafeLeverage
+        );
         adaptiveInfo = {
             adjusted: true,
             original_leverage: `${originalLev}x`,
             adapted_leverage: `${leverage}x`,
-            reason: `Capital ($${clientBalance.toFixed(2)}) is low. Automatically adjusted leverage to ${leverage}x so required margin ($${(notionalValue / leverage).toFixed(2)}) safely fits available balance.`
+            max_safe_leverage: `${preGuard.maxSafeLeverage}x`,
+            reason: `Capital ($${clientBalance.toFixed(2)}) is low. Adjusted leverage safely to ${leverage}x (capped <= ${preGuard.maxSafeLeverage}x so SL sits inside liquidation).`
         };
     }
 
+    const liqGuard = evaluateLiquidationGuard({
+        entryPrice,
+        stopLoss,
+        side: filterResult.trade_details.side,
+        lotSize,
+        multiplier,
+        leverage,
+        availableBalance: clientBalance
+    });
+
     const requiredMargin = notionalValue / leverage;
-    const dollarRisk1R = lotSize * Math.abs(entryPrice - stopLoss) * multiplier;
+    const dollarRisk1R = liqGuard.dollarRisk1R;
     const dollarReward3R = lotSize * Math.abs(filterResult.trade_details.take_profit - entryPrice) * multiplier;
 
     const marginSafety = {
@@ -1140,6 +1213,10 @@ async function handleTradeSignal(signalData, accountOverride = null) {
         contract_multiplier: multiplier,
         notional_value_usd: parseFloat(notionalValue.toFixed(2)),
         leverage: `${leverage}x`,
+        max_safe_leverage: `${liqGuard.maxSafeLeverage}x`,
+        estimated_liquidation_price: liqGuard.estLiqPrice,
+        sl_distance_pct: parseFloat((liqGuard.slPct * 100).toFixed(2)),
+        est_liq_distance_pct: parseFloat((liqGuard.estLiqDistPct * 100).toFixed(2)),
         adaptive_leverage: adaptiveInfo,
         capital_risk_percent: `${riskPct}%`,
         target_risk_usd: parseFloat((clientBalance * (riskPct / 100)).toFixed(2)),
@@ -1152,7 +1229,18 @@ async function handleTradeSignal(signalData, accountOverride = null) {
 
     if (clientBalance > 0 && requiredMargin > clientBalance) {
         marginSafety.margin_status = 'INSUFFICIENT_MARGIN';
-        marginSafety.reason = `Required margin ($${requiredMargin.toFixed(2)} at ${leverage}x leverage) exceeds available balance ($${clientBalance.toFixed(2)}). Capital is too low to maintain even at maximum leverage!`;
+        marginSafety.reason = `Required margin ($${requiredMargin.toFixed(2)} at ${leverage}x safe leverage) exceeds available balance ($${clientBalance.toFixed(2)}). Cannot take trade without exposing SL past liquidation!`;
+        results.steps.margin_and_sizing_check = marginSafety;
+        results.verdict = 'REJECTED';
+        results.reject_reason = marginSafety.reason;
+        return results;
+    }
+
+    if (liqGuard.unsafe) {
+        marginSafety.margin_status = 'SL_BEYOND_LIQUIDATION';
+        marginSafety.reason = liqGuard.slBeyondLiq
+            ? `SL_BEYOND_LIQUIDATION: SL distance (${(liqGuard.slPct * 100).toFixed(2)}%) reaches or exceeds estimated liquidation (~${(liqGuard.estLiqDistPct * 100).toFixed(2)}% at ${leverage}x). Trade blocked to prevent premature liquidation.`
+            : `SL_BEYOND_LIQUIDATION: 1R SL risk ($${dollarRisk1R.toFixed(2)}) exceeds 85% of wallet ($${clientBalance.toFixed(2)}), risking liquidation before SL protection.`;
         results.steps.margin_and_sizing_check = marginSafety;
         results.verdict = 'REJECTED';
         results.reject_reason = marginSafety.reason;
@@ -2217,7 +2305,51 @@ function startServer() {
                     };
                     const primaryHost = getDeltaBaseUrl(environment);
                     const prodId = await getProductId(primaryHost, deltaSymbol);
-                    const leverage = Number(data.leverage) || 10;
+                    let leverage = Number(data.leverage) || 10;
+                    const orderSize = Math.max(1, Number(data.size) || 1);
+
+                    // Option 4 Hybrid Guard for Manual Orders too: prevent SL beyond liquidation on low margin
+                    if (Number(data.stopLoss) > 0) {
+                        const balRes = await fetchDeltaBalance(relayConf).catch(() => ({ success: false }));
+                        const refEntry = Number(data.limitPrice) > 0
+                            ? Number(data.limitPrice)
+                            : (activeScanner?.livePrices?.get(deltaSymbol) || 0);
+                        if (balRes.success && refEntry > 0) {
+                            const mult = getContractMultiplier(deltaSymbol);
+                            const guardPre = evaluateLiquidationGuard({
+                                entryPrice: refEntry,
+                                stopLoss: Number(data.stopLoss),
+                                side: data.side || 'BUY',
+                                lotSize: orderSize,
+                                multiplier: mult,
+                                leverage,
+                                availableBalance: Number(balRes.available_balance || 0)
+                            });
+                            if (leverage > guardPre.maxSafeLeverage) {
+                                leverage = guardPre.maxSafeLeverage;
+                            }
+                            const guardFinal = evaluateLiquidationGuard({
+                                entryPrice: refEntry,
+                                stopLoss: Number(data.stopLoss),
+                                side: data.side || 'BUY',
+                                lotSize: orderSize,
+                                multiplier: mult,
+                                leverage,
+                                availableBalance: Number(balRes.available_balance || 0)
+                            });
+                            const reqMarginManual = (orderSize * refEntry * mult) / leverage;
+                            if (reqMarginManual > balRes.available_balance || guardFinal.unsafe) {
+                                const msg = guardFinal.slBeyondLiq
+                                    ? `SL_BEYOND_LIQUIDATION: SL (${(guardFinal.slPct * 100).toFixed(2)}%) exceeds est. liquidation (~${(guardFinal.estLiqDistPct * 100).toFixed(2)}% at ${leverage}x)`
+                                    : guardFinal.riskExceedsWallet
+                                        ? `SL_BEYOND_LIQUIDATION: 1R risk ($${guardFinal.dollarRisk1R.toFixed(2)}) exceeds 85% of available balance ($${Number(balRes.available_balance).toFixed(2)})`
+                                        : `INSUFFICIENT_SAFE_MARGIN: Required $${reqMarginManual.toFixed(2)} at safe ${leverage}x > Available $${Number(balRes.available_balance).toFixed(2)}`;
+                                res.writeHead(400, { 'Content-Type': 'application/json' });
+                                return res.end(JSON.stringify({ success: false, orderId: null, error: msg }));
+                            }
+                        }
+                    }
+
                     await setDeltaProductLeverage(primaryHost, prodId, leverage, relayConf).catch(() => {});
 
                     const isLimit = data.orderType === 'limit_order' || (data.limitPrice !== undefined && Number(data.limitPrice) > 0);
@@ -4005,6 +4137,7 @@ module.exports = {
     editDeltaStopLossOrder: editDeltaOrderPrice,
     editDeltaTakeProfitOrder: editDeltaOrderPrice,
     calculateAdaptiveLeverage,
+    evaluateLiquidationGuard,
     loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
     getRecentExecutionAuditFromDb,

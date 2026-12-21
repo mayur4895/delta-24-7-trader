@@ -29,6 +29,7 @@ const {
     getContractMultiplier,
     maxExchangeLeverage,
     calculateAdaptiveLeverage,
+    evaluateLiquidationGuard,
     loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
     getRecentExecutionAuditFromDb,
@@ -3994,17 +3995,41 @@ class StrategyScanner {
                         return;
                     }
 
-                    // 2. Check REAL balance vs required margin
+                    // 2. Check REAL balance vs required safe margin & SL-vs-Liquidation clearance (Option 4 Hybrid Guard)
                     const balance = balRes.available_balance;
                     const multiplier = getContractMultiplier(sym);
                     const notional = triggerPrice * multiplier;
-                    const rawLeverage = calculateAdaptiveLeverage(notional, balance, 10, sym);
-                    const effectiveLeverage = Math.min(rawLeverage, maxLevCap > 0 ? maxLevCap : 100);
+                    const userLevCap = maxLevCap > 0 ? maxLevCap : 100;
+                    const guardPre = evaluateLiquidationGuard({
+                        entryPrice: triggerPrice,
+                        stopLoss: zone.sl,
+                        side: zone.side,
+                        lotSize: 1,
+                        multiplier,
+                        leverage: userLevCap,
+                        availableBalance: balance
+                    });
+                    const safeLevCap = Math.min(userLevCap, guardPre.maxSafeLeverage);
+                    const rawLeverage = calculateAdaptiveLeverage(notional, balance, 10, sym, safeLevCap);
+                    const effectiveLeverage = Math.min(rawLeverage, safeLevCap);
                     const reqMargin = notional / effectiveLeverage;
-                    const isMarginIssue = reqMargin > balance;
+                    const guardFinal = evaluateLiquidationGuard({
+                        entryPrice: triggerPrice,
+                        stopLoss: zone.sl,
+                        side: zone.side,
+                        lotSize: 1,
+                        multiplier,
+                        leverage: effectiveLeverage,
+                        availableBalance: balance
+                    });
+                    const isMarginIssue = reqMargin > balance || guardFinal.unsafe;
 
                     if (isMarginIssue) {
-                        const rejectReason = `INSUFFICIENT_MARGIN: Required $${reqMargin.toFixed(2)} at ${effectiveLeverage}x > Available $${balance.toFixed(2)}`;
+                        const rejectReason = reqMargin > balance
+                            ? `INSUFFICIENT_SAFE_MARGIN: Required $${reqMargin.toFixed(2)} at safe ${effectiveLeverage}x (SL ${(guardFinal.slPct * 100).toFixed(2)}% max ${safeLevCap}x) > Available $${balance.toFixed(2)}`
+                            : guardFinal.slBeyondLiq
+                                ? `SL_BEYOND_LIQUIDATION: SL (${(guardFinal.slPct * 100).toFixed(2)}%) reaches est. liquidation (~${(guardFinal.estLiqDistPct * 100).toFixed(2)}% at ${effectiveLeverage}x)`
+                                : `SL_BEYOND_LIQUIDATION: 1R risk ($${guardFinal.dollarRisk1R.toFixed(2)}) exceeds 85% of wallet ($${balance.toFixed(2)})`;
                         this.logMessage(`⚠️ [MARGIN BLOCKED - ${acctLabel} - ${sym}] ${rejectReason}`);
                         this.recordExecutionAudit({
                             userId: acct.userId,
@@ -4437,8 +4462,11 @@ class StrategyScanner {
 
             const mult = getContractMultiplier(sym);
             const maxLev = (maxExchangeLeverage && maxExchangeLeverage[sym]) ? maxExchangeLeverage[sym] : 50;
+            const safeStratLev = Math.min(maxLev, 39); // Safe leverage ceiling for max 1.95% SL (+0.6% liq buffer)
             const notionalUsd = liveP > 0 ? parseFloat((liveP * mult).toFixed(2)) : null;
-            const minMarginUsd = notionalUsd !== null ? parseFloat((notionalUsd / maxLev).toFixed(4)) : null;
+            const minMarginUsd = notionalUsd !== null
+                ? parseFloat(Math.max(notionalUsd / safeStratLev, (notionalUsd * 0.0195) / 0.85).toFixed(4))
+                : null;
             const accountOk = Boolean(this.lastBalanceCheck.success);
             const autoExecuteEnabled = Boolean(this.lastBalanceCheck.autoExecute);
             const canAfford = accountOk && minMarginUsd !== null ? balUsd >= minMarginUsd : false;
