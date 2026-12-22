@@ -43,24 +43,15 @@ let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persis
 function normalizeStrategyId(raw) {
     const clean = String(raw || '').trim().toUpperCase();
     if (
-        clean === 'PURE_SUPPLY_DEMAND_15M' ||
-        clean === 'SUPPLY_DEMAND_15M' ||
-        clean === 'PURE_SD_15M' ||
-        clean === 'SUPPLY_DEMAND'
+        clean === 'SD_FVG_BOS_15M' ||
+        clean === 'SD_FVG_BOS' ||
+        clean === 'PAT_SD_FVG_15M' ||
+        clean === 'FVG_BOS_15M' ||
+        clean === 'INSTITUTIONAL_SD_FVG'
     ) {
-        return 'PURE_SUPPLY_DEMAND_15M';
+        return 'SD_FVG_BOS_15M';
     }
-    if (
-        clean === 'PURE_LIQ_SWEEP_15M' ||
-        clean === 'LIQ_SWEEP_15M' ||
-        clean === 'LIQ_SWEEP' ||
-        clean === 'ICT_AMD_VP_CROWD' ||
-        clean === 'ICT_AMD_VP' ||
-        clean === 'AMD_VP'
-    ) {
-        return 'PURE_LIQ_SWEEP_15M';
-    }
-    return 'PURE_SHARP_COIL_15M';
+    return 'PURE_SUPPLY_DEMAND_15M';
 }
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
@@ -103,7 +94,7 @@ function loadConfig() {
         risk: {
             max_daily_trades: 'unlimited',
             default_rrr: 3,
-            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'MERGE_SMC_PLUS_SHARK'),
+            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'PURE_SUPPLY_DEMAND_15M'),
             capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 5.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
             half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',

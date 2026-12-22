@@ -214,9 +214,8 @@ function getAssetProximityPct(sym) {
 function isWithinPreAlertExecutionWindow(activeStrategy, nowMs = Date.now()) {
     const strat = String(activeStrategy || '').toUpperCase();
     if (
-        strat === 'PURE_SHARP_COIL_15M' ||
-        strat === 'PURE_LIQ_SWEEP_15M' ||
-        strat === 'PURE_SUPPLY_DEMAND_15M'
+        strat === 'PURE_SUPPLY_DEMAND_15M' ||
+        strat === 'SD_FVG_BOS_15M'
     ) {
         return (nowMs % 900000) >= (13 * 60 * 1000);
     }
@@ -422,11 +421,9 @@ function formatApproachingZoneMessage(setup) {
         hour12: true 
     }) + ' IST';
 
-    const actionNote = setup.activeStrategy === 'PURE_LIQ_SWEEP_15M'
-        ? 'Action: *Price is near 15M Liquidity Sweep + 48H POC reclaim zone. Auto-execution triggers on 15M candle close (1:2 Book + 1:3 TP).*'
-        : setup.activeStrategy === 'PURE_SUPPLY_DEMAND_15M'
-            ? 'Action: *Price is tapping a fresh 15M/1H Supply or Demand zone (or VAL/VAH). Auto-execution triggers on 15M rejection close (1:2 Book + 1:3 TP).*'
-            : 'Action: *Price is near 15M Sharp Coil rim + 48H POC zone. Auto-execution triggers on 15M candle close (1:2 Book + 1:3 TP).*';
+    const actionNote = setup.activeStrategy === 'SD_FVG_BOS_15M'
+        ? 'Action: *Price is inside a fresh 4H/1H/15M S&D + FVG Imbalance + BOS pocket. Auto-execution triggers on calm 15M Body-Engulfing confirmation (1:2 Book + 1:3 TP).*'
+        : 'Action: *Price is tapping a fresh 15M/1H Supply or Demand zone (or VAL/VAH pierce). Auto-execution triggers on 15M rejection close (1:2 Book + 1:3 TP).*';
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
