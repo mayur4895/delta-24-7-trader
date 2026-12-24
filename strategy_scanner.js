@@ -1797,8 +1797,9 @@ class StrategyScanner {
                 ? 'BEARISH'
                 : 'NEUTRAL';
 
-        const MIN_SL_PCT = 0.015;
-        const targetRrr = 3.0;
+        const MIN_SL_PCT = 0.009;
+        const MAX_SL_PCT = 0.0145;
+        const targetRrr = 2.2;
         let targetZone = null;
         let setupStatus = 'NO_DISPLACEMENT_ZONE';
         let setupStatusLabel = inDeadZone
@@ -1821,11 +1822,11 @@ class StrategyScanner {
 
                 if (z.side === 'BUY' && bias === 'BULLISH' && b.close > z.top && (b.close > b.open || lw >= 0.35) && dr >= 0.25 && volOk) {
                     const fill = parseFloat(b.close.toFixed(4));
-                    const rawSl = Math.min(tapLo, z.bot) - medRng * 0.55;
-                    const sl = parseFloat(Math.max(fill * 0.9805, Math.min(rawSl, fill * (1 - MIN_SL_PCT))).toFixed(4));
+                    const rawSl = Math.min(tapLo, z.bot) - medRng * 0.50;
+                    const sl = parseFloat(Math.max(fill * (1 - MAX_SL_PCT), Math.min(rawSl, fill * (1 - MIN_SL_PCT))).toFixed(4));
                     const riskDist = fill - sl;
                     const riskPct = (riskDist / fill) * 100;
-                    if (riskDist > 0 && riskPct <= 1.95) {
+                    if (riskDist > 0 && riskPct <= 1.46) {
                         const tp = parseFloat((fill + riskDist * targetRrr).toFixed(4));
                         setupStatus = 'READY_FOR_EXECUTION';
                         entryOrigin = z.origin;
@@ -1842,12 +1843,12 @@ class StrategyScanner {
                             rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
                             riskPct: parseFloat(riskPct.toFixed(2)),
                             tradeCategory: '🎯 INTRADAY',
-                            expectedDuration: '~1 to 6 Hours',
+                            expectedDuration: '~1 to 5 Hours',
                             timeframe: '15M',
                             strategyTag: 'PURE_SUPPLY_DEMAND_15M',
-                            rrr: '1:3 (1:2 Book >1 Lot)',
+                            rrr: '1:2.2 (1:1.5 Book >1 Lot)',
                             rrrNum: targetRrr,
-                            rrrLabel: '1:3',
+                            rrrLabel: '1:2.2',
                             distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
                             distancePct: parseFloat((((currentPrice - fill) / currentPrice) * 100).toFixed(2))
                         };
@@ -1855,11 +1856,11 @@ class StrategyScanner {
                     }
                 } else if (z.side === 'SELL' && bias === 'BEARISH' && b.close < z.bot && (b.close < b.open || uw >= 0.35) && dr <= -0.25 && volOk) {
                     const fill = parseFloat(b.close.toFixed(4));
-                    const rawSl = Math.max(tapHi, z.top) + medRng * 0.55;
-                    const sl = parseFloat(Math.min(fill * 1.0195, Math.max(rawSl, fill * (1 + MIN_SL_PCT))).toFixed(4));
+                    const rawSl = Math.max(tapHi, z.top) + medRng * 0.50;
+                    const sl = parseFloat(Math.min(fill * (1 + MAX_SL_PCT), Math.max(rawSl, fill * (1 + MIN_SL_PCT))).toFixed(4));
                     const riskDist = sl - fill;
                     const riskPct = (riskDist / fill) * 100;
-                    if (riskDist > 0 && riskPct <= 1.95) {
+                    if (riskDist > 0 && riskPct <= 1.46) {
                         const tp = parseFloat((fill - riskDist * targetRrr).toFixed(4));
                         setupStatus = 'READY_FOR_EXECUTION';
                         entryOrigin = z.origin;
@@ -1876,12 +1877,12 @@ class StrategyScanner {
                             rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
                             riskPct: parseFloat(riskPct.toFixed(2)),
                             tradeCategory: '🎯 INTRADAY',
-                            expectedDuration: '~1 to 6 Hours',
+                            expectedDuration: '~1 to 5 Hours',
                             timeframe: '15M',
                             strategyTag: 'PURE_SUPPLY_DEMAND_15M',
-                            rrr: '1:3 (1:2 Book >1 Lot)',
+                            rrr: '1:2.2 (1:1.5 Book >1 Lot)',
                             rrrNum: targetRrr,
-                            rrrLabel: '1:3',
+                            rrrLabel: '1:2.2',
                             distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
                             distancePct: parseFloat((((fill - currentPrice) / currentPrice) * 100).toFixed(2))
                         };
@@ -1905,11 +1906,11 @@ class StrategyScanner {
                     const side = buyVal ? 'BUY' : 'SELL';
                     const fill = parseFloat(b.close.toFixed(4));
                     const sl = side === 'BUY'
-                        ? parseFloat(Math.max(fill * 0.9805, Math.min(lwLo - medRng * 0.55, fill * (1 - MIN_SL_PCT))).toFixed(4))
-                        : parseFloat(Math.min(fill * 1.0195, Math.max(lwHi + medRng * 0.55, fill * (1 + MIN_SL_PCT))).toFixed(4));
+                        ? parseFloat(Math.max(fill * (1 - MAX_SL_PCT), Math.min(lwLo - medRng * 0.50, fill * (1 - MIN_SL_PCT))).toFixed(4))
+                        : parseFloat(Math.min(fill * (1 + MAX_SL_PCT), Math.max(lwHi + medRng * 0.50, fill * (1 + MIN_SL_PCT))).toFixed(4));
                     const riskDist = side === 'BUY' ? (fill - sl) : (sl - fill);
                     const riskPct = (riskDist / fill) * 100;
-                    if (riskDist > 0 && riskPct <= 1.95) {
+                    if (riskDist > 0 && riskPct <= 1.46) {
                         const tp = parseFloat((side === 'BUY' ? fill + riskDist * targetRrr : fill - riskDist * targetRrr).toFixed(4));
                         setupStatus = 'READY_FOR_EXECUTION';
                         entryOrigin = buyVal ? 'VAL Demand' : 'VAH Supply';
@@ -1928,12 +1929,12 @@ class StrategyScanner {
                             rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
                             riskPct: parseFloat(riskPct.toFixed(2)),
                             tradeCategory: '🎯 INTRADAY',
-                            expectedDuration: '~1 to 6 Hours',
+                            expectedDuration: '~1 to 5 Hours',
                             timeframe: '15M',
                             strategyTag: 'PURE_SUPPLY_DEMAND_15M',
-                            rrr: '1:3 (1:2 Book >1 Lot)',
+                            rrr: '1:2.2 (1:1.5 Book >1 Lot)',
                             rrrNum: targetRrr,
-                            rrrLabel: '1:3',
+                            rrrLabel: '1:2.2',
                             distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
                             distancePct: parseFloat((((side === 'BUY' ? currentPrice - fill : fill - currentPrice) / currentPrice) * 100).toFixed(2))
                         };
@@ -1965,8 +1966,8 @@ class StrategyScanner {
                 if (bestCand && bestCand.entry > 0) {
                     const entryPx = parseFloat(bestCand.entry.toFixed(4));
                     const slPrev = bias === 'BULLISH'
-                        ? parseFloat(Math.max(entryPx * 0.9805, Math.min(bestCand.slBound - medRng * 0.55, entryPx * (1 - MIN_SL_PCT))).toFixed(4))
-                        : parseFloat(Math.min(entryPx * 1.0195, Math.max(bestCand.slBound + medRng * 0.55, entryPx * (1 + MIN_SL_PCT))).toFixed(4));
+                        ? parseFloat(Math.max(entryPx * (1 - MAX_SL_PCT), Math.min(bestCand.slBound - medRng * 0.50, entryPx * (1 - MIN_SL_PCT))).toFixed(4))
+                        : parseFloat(Math.min(entryPx * (1 + MAX_SL_PCT), Math.max(bestCand.slBound + medRng * 0.50, entryPx * (1 + MIN_SL_PCT))).toFixed(4));
                     const rDist = Math.abs(entryPx - slPrev);
                     setupStatus = 'WATCHING_SUPPLY_DEMAND';
                     setupStatusLabel = `⏳ WATCHING NEAREST ${bestCand.label.toUpperCase()} ($${entryPx})`;
@@ -1982,12 +1983,12 @@ class StrategyScanner {
                         rewardDist: parseFloat((rDist * targetRrr).toFixed(4)),
                         riskPct: parseFloat(((rDist / entryPx) * 100).toFixed(2)),
                         tradeCategory: '🎯 INTRADAY',
-                        expectedDuration: '~1 to 6 Hours',
+                        expectedDuration: '~1 to 5 Hours',
                         timeframe: '15M',
                         strategyTag: 'PURE_SUPPLY_DEMAND_15M',
-                        rrr: '1:3 (1:2 Book >1 Lot)',
+                        rrr: '1:2.2 (1:1.5 Book >1 Lot)',
                         rrrNum: targetRrr,
-                        rrrLabel: '1:3',
+                        rrrLabel: '1:2.2',
                         distanceUsd: parseFloat(Math.abs(currentPrice - entryPx).toFixed(4)),
                         distancePct: parseFloat((((bias === 'BULLISH' ? currentPrice - entryPx : entryPx - currentPrice) / currentPrice) * 100).toFixed(2))
                     };
@@ -2238,8 +2239,9 @@ class StrategyScanner {
         const knifeBear = (p1.close < p1.open && p1Body >= medRng * 1.65) || (p2.close < p2.open && p2Body >= medRng * 1.85);
         const knifeBull = (p1.close > p1.open && p1Body >= medRng * 1.65) || (p2.close > p2.open && p2Body >= medRng * 1.85);
 
-        const MIN_SL_PCT = 0.015;
-        const targetRrr = 3.0;
+        const MIN_SL_PCT = 0.009;
+        const MAX_SL_PCT = 0.0145;
+        const targetRrr = 2.2;
         let targetZone = null;
         let setupStatus = 'NO_DISPLACEMENT_ZONE';
         let setupStatusLabel = inDeadZone
@@ -2264,11 +2266,11 @@ class StrategyScanner {
                     const engulfOk = b.close > Math.max(p1.open, p1.close) && b.close > b.open;
                     if (engulfOk && dr >= 0.25 && volOk) {
                         const fill = parseFloat(b.close.toFixed(4));
-                        const rawSl = tapLo - medRng * 0.55;
-                        const sl = parseFloat(Math.max(fill * 0.9805, Math.min(rawSl, fill * (1 - MIN_SL_PCT))).toFixed(4));
+                        const rawSl = tapLo - medRng * 0.50;
+                        const sl = parseFloat(Math.max(fill * (1 - MAX_SL_PCT), Math.min(rawSl, fill * (1 - MIN_SL_PCT))).toFixed(4));
                         const riskDist = fill - sl;
                         const riskPct = (riskDist / fill) * 100;
-                        if (riskDist > 0 && riskPct <= 1.95) {
+                        if (riskDist > 0 && riskPct <= 1.46) {
                             const tp = parseFloat((fill + riskDist * targetRrr).toFixed(4));
                             setupStatus = 'READY_FOR_EXECUTION';
                             entryOrigin = z.origin;
@@ -2285,12 +2287,12 @@ class StrategyScanner {
                                 rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
                                 riskPct: parseFloat(riskPct.toFixed(2)),
                                 tradeCategory: '🎯 INTRADAY',
-                                expectedDuration: '~1 to 6 Hours',
+                                expectedDuration: '~1 to 5 Hours',
                                 timeframe: '15M',
                                 strategyTag: 'SD_FVG_BOS_15M',
-                                rrr: '1:3 (1:2 Book >1 Lot)',
+                                rrr: '1:2.2 (1:1.5 Book >1 Lot)',
                                 rrrNum: targetRrr,
-                                rrrLabel: '1:3',
+                                rrrLabel: '1:2.2',
                                 distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
                                 distancePct: parseFloat((((currentPrice - fill) / currentPrice) * 100).toFixed(2))
                             };
@@ -2303,11 +2305,11 @@ class StrategyScanner {
                     const engulfOk = b.close < Math.min(p1.open, p1.close) && b.close < b.open;
                     if (engulfOk && dr <= -0.25 && volOk) {
                         const fill = parseFloat(b.close.toFixed(4));
-                        const rawSl = tapHi + medRng * 0.55;
-                        const sl = parseFloat(Math.min(fill * 1.0195, Math.max(rawSl, fill * (1 + MIN_SL_PCT))).toFixed(4));
+                        const rawSl = tapHi + medRng * 0.50;
+                        const sl = parseFloat(Math.min(fill * (1 + MAX_SL_PCT), Math.max(rawSl, fill * (1 + MIN_SL_PCT))).toFixed(4));
                         const riskDist = sl - fill;
                         const riskPct = (riskDist / fill) * 100;
-                        if (riskDist > 0 && riskPct <= 1.95) {
+                        if (riskDist > 0 && riskPct <= 1.46) {
                             const tp = parseFloat((fill - riskDist * targetRrr).toFixed(4));
                             setupStatus = 'READY_FOR_EXECUTION';
                             entryOrigin = z.origin;
@@ -2324,12 +2326,12 @@ class StrategyScanner {
                                 rewardDist: parseFloat((riskDist * targetRrr).toFixed(4)),
                                 riskPct: parseFloat(riskPct.toFixed(2)),
                                 tradeCategory: '🎯 INTRADAY',
-                                expectedDuration: '~1 to 6 Hours',
+                                expectedDuration: '~1 to 5 Hours',
                                 timeframe: '15M',
                                 strategyTag: 'SD_FVG_BOS_15M',
-                                rrr: '1:3 (1:2 Book >1 Lot)',
+                                rrr: '1:2.2 (1:1.5 Book >1 Lot)',
                                 rrrNum: targetRrr,
-                                rrrLabel: '1:3',
+                                rrrLabel: '1:2.2',
                                 distanceUsd: parseFloat(Math.abs(currentPrice - fill).toFixed(4)),
                                 distancePct: parseFloat((((fill - currentPrice) / currentPrice) * 100).toFixed(2))
                             };
@@ -2353,8 +2355,8 @@ class StrategyScanner {
                 if (bestCand && bestCand.entry > 0) {
                     const entryPx = parseFloat(bestCand.entry.toFixed(4));
                     const slPrev = bias === 'BULLISH'
-                        ? parseFloat(Math.max(entryPx * 0.9805, Math.min(bestCand.slBound - medRng * 0.55, entryPx * (1 - MIN_SL_PCT))).toFixed(4))
-                        : parseFloat(Math.min(entryPx * 1.0195, Math.max(bestCand.slBound + medRng * 0.55, entryPx * (1 + MIN_SL_PCT))).toFixed(4));
+                        ? parseFloat(Math.max(entryPx * (1 - MAX_SL_PCT), Math.min(bestCand.slBound - medRng * 0.50, entryPx * (1 - MIN_SL_PCT))).toFixed(4))
+                        : parseFloat(Math.min(entryPx * (1 + MAX_SL_PCT), Math.max(bestCand.slBound + medRng * 0.50, entryPx * (1 + MIN_SL_PCT))).toFixed(4));
                     const rDist = Math.abs(entryPx - slPrev);
                     setupStatus = 'WATCHING_SD_FVG_BOS';
                     setupStatusLabel = `⏳ WATCHING ${bestCand.label} ($${entryPx})`;
@@ -2370,12 +2372,12 @@ class StrategyScanner {
                         rewardDist: parseFloat((rDist * targetRrr).toFixed(4)),
                         riskPct: parseFloat(((rDist / entryPx) * 100).toFixed(2)),
                         tradeCategory: '🎯 INTRADAY',
-                        expectedDuration: '~1 to 6 Hours',
+                        expectedDuration: '~1 to 5 Hours',
                         timeframe: '15M',
                         strategyTag: 'SD_FVG_BOS_15M',
-                        rrr: '1:3 (1:2 Book >1 Lot)',
+                        rrr: '1:2.2 (1:1.5 Book >1 Lot)',
                         rrrNum: targetRrr,
-                        rrrLabel: '1:3',
+                        rrrLabel: '1:2.2',
                         distanceUsd: parseFloat(Math.abs(currentPrice - entryPx).toFixed(4)),
                         distancePct: parseFloat((((bias === 'BULLISH' ? currentPrice - entryPx : entryPx - currentPrice) / currentPrice) * 100).toFixed(2))
                     };
@@ -2675,29 +2677,29 @@ class StrategyScanner {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
             } else if (multiStepEnabled && (activeStrategy === 'PURE_SUPPLY_DEMAND_15M' || activeStrategy === 'SD_FVG_BOS_15M')) {
-                // Intraday 1:2 Partial Profit Booking (>1 lot) + 1:3 Target Runner:
-                // - Both S&D intraday strategies lock BE at +1.15R -> +0.20R to cut SL-hunt reversals
-                // - At +2.00R (1:2 complete): if >1 lot, book 50% lots via reduce-only market & lock SL to +1.00R for remaining lots to 1:3
-                const beTriggerR = 1.15;
-                const beLockR = 0.20;
-                if (liveR >= 2.0 && item.positionSize > 1 && !this.partialBookedLocks.has(lockKey)) {
+                // Fast Intraday 1:1.5 Partial Profit Booking (>1 lot) + 1:2.2 Target Runner:
+                // - Both S&D intraday strategies lock BE at +1.00R -> +0.18R Risk-Free BE
+                // - At +1.50R (1:1.5 complete): if >1 lot, book 50% lots via reduce-only market & lock SL to +0.75R for remaining lots to 1:2.2
+                const beTriggerR = 1.00;
+                const beLockR = 0.18;
+                if (liveR >= 1.5 && item.positionSize > 1 && !this.partialBookedLocks.has(lockKey)) {
                     targetStep = {
-                        triggerR: 2.0,
-                        lockR: 1.0,
+                        triggerR: 1.5,
+                        lockR: 0.75,
                         partialBookAt2R: true,
-                        tag: 'PARTIAL_BOOK_1_2',
-                        label: `+2.00R (1:2) Hit -> Book 50% & Trail SL +1.0R to 1:3`
+                        tag: 'PARTIAL_BOOK_1_5',
+                        label: `+1.50R (1:1.5) Hit -> Book 50% & Trail SL +0.75R to 1:2.2`
                     };
-                } else if (liveR >= 2.0 && item.currentLockR < 0.95) {
-                    const trailLock = item.positionSize === 1 ? 1.25 : 1.0;
+                } else if (liveR >= 1.5 && item.currentLockR < 0.70) {
+                    const trailLock = item.positionSize === 1 ? 0.90 : 0.75;
                     targetStep = {
-                        triggerR: 2.0,
+                        triggerR: 1.5,
                         lockR: trailLock,
-                        tag: 'LOCK_1_0R_FOR_1_3',
-                        label: `+2.00R (1:2) Hit -> SL Locked +${trailLock}R to 1:3`
+                        tag: 'LOCK_0_75R_FOR_2_2',
+                        label: `+1.50R (1:1.5) Hit -> SL Locked +${trailLock}R to 1:2.2`
                     };
                 } else if (liveR >= beTriggerR && item.currentLockR < (beLockR - 0.05)) {
-                    targetStep = { triggerR: beTriggerR, lockR: beLockR, tag: 'STAGE2_BE_0_25R', label: `+${beTriggerR.toFixed(2)}R Hit -> +${beLockR.toFixed(2)}R Risk-Free BE` };
+                    targetStep = { triggerR: beTriggerR, lockR: beLockR, tag: 'STAGE2_BE_0_18R', label: `+${beTriggerR.toFixed(2)}R Hit -> +${beLockR.toFixed(2)}R Risk-Free BE` };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }

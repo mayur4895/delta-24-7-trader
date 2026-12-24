@@ -422,8 +422,8 @@ function formatApproachingZoneMessage(setup) {
     }) + ' IST';
 
     const actionNote = setup.activeStrategy === 'SD_FVG_BOS_15M'
-        ? 'Action: *Price is inside a fresh 4H/1H/15M S&D + FVG Imbalance + BOS pocket. Auto-execution triggers on calm 15M Body-Engulfing confirmation (1:2 Book + 1:3 TP).*'
-        : 'Action: *Price is tapping a fresh 15M/1H Supply or Demand zone (or VAL/VAH pierce). Auto-execution triggers on 15M rejection close (1:2 Book + 1:3 TP).*';
+        ? 'Action: *Price is inside a fresh 4H/1H/15M S&D + FVG Imbalance + BOS pocket. Auto-execution triggers on calm 15M Body-Engulfing confirmation (1:1.5 Book + 1:2.2 TP).*'
+        : 'Action: *Price is tapping a fresh 15M/1H Supply or Demand zone (or VAL/VAH pierce). Auto-execution triggers on 15M rejection close (1:1.5 Book + 1:2.2 TP).*';
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
@@ -435,7 +435,7 @@ function formatApproachingZoneMessage(setup) {
 • Planned Entry: *$${entry}*
 • Planned Stop Loss: *$${sl}*
 • Planned Take Profit: *$${tp}*
-• Target RRR: *1:3* (Range: 1:2 to 1:4)
+• Target RRR: *1:2.2* (Fast Intraday • 1:1.5 Partial Book)
 • Current Price: *$${currentPrice}* (*${distPct}% from entry*)
 • ${actionNote}
 • Alert Time: *${timeIst}*`;
@@ -467,12 +467,12 @@ function formatTradeAlertMessage(trade) {
     const directionPlain = isLong ? 'LONG' : 'SHORT';
 
     const tradeCategory = trade.tradeCategory || trade.trade_category || '🎯 INTRADAY';
-    const expectedDuration = trade.expectedDuration || trade.expected_duration || '~2 to 8 Hours';
+    const expectedDuration = trade.expectedDuration || trade.expected_duration || '~1 to 5 Hours';
 
     const entry = trade.entry_price || trade.entryPrice || trade.entry || trade.price || 'N/A';
     const sl = trade.stop_loss || trade.stopLoss || trade.sl || 'N/A';
     const tp = trade.take_profit || trade.takeProfit || trade.tp || 'N/A';
-    const rrr = trade.rrr || '1:3';
+    const rrr = trade.rrr || '1:2.2';
     const capitalRiskPct = trade.capital_risk_percent || '5%';
     const orderType = (trade.order_type || trade.orderType || 'Market');
     const orderId = trade.order_id || trade.orderId || 'DELTA_LIVE';
@@ -531,7 +531,7 @@ function formatTradeAlertMessage(trade) {
 • Entry: *$${entry}*
 • Stop Loss: *$${sl}*
 • Take Profit: *$${tp}*
-• Target RRR: *${rrr}* (Range: 1:2 to 1:4)
+• Target RRR: *${rrr}* (Fast Intraday)
 • Capital Risk: *${capitalRiskPct}*
 ${statusLine}
 • Entry Time: *${entryTimeIst}*`;
@@ -731,13 +731,13 @@ async function sendWhatsAppBreakevenAlert(info) {
     }
     sentSignatures.set(signature, now);
 
-    const lockLabel = info.lockLabel || '+1.0R Hit -> +0.1R Risk-Free';
+    const lockLabel = info.lockLabel || '+1.00R Hit -> +0.18R Risk-Free BE';
     const lockRNum = Number(info.lockR);
-    const footerNote = Number.isFinite(lockRNum) && lockRNum >= 1.0
-        ? `Profit locked (+${lockRNum.toFixed(1)}R guaranteed) — 100% position still targeting 1:3 TP.`
+    const footerNote = Number.isFinite(lockRNum) && lockRNum >= 0.70
+        ? `Profit locked (+${lockRNum.toFixed(2)}R guaranteed) — remaining position still targeting 1:2.2 TP.`
         : Number.isFinite(lockRNum) && lockRNum < 0
-        ? `Downside cut to ${lockRNum.toFixed(1)}R — remaining room preserved for 1:3 Target.`
-        : `Risk eliminated — position is now risk-free running toward 1:3 Target.`;
+        ? `Downside cut to ${lockRNum.toFixed(2)}R — remaining room preserved for 1:2.2 Target.`
+        : `Risk eliminated — position is now risk-free running toward 1:2.2 Target.`;
 
     const text =
 `🛡️ *Delta SL Trail Activated (${lockLabel})*
@@ -747,7 +747,7 @@ async function sendWhatsAppBreakevenAlert(info) {
 • Entry Price: *$${info.entryPrice}*
 • Previous Stop-Loss: *$${info.oldSl}*
 • New Protected SL: *$${info.newSl}*
-• Target (3R): *$${info.tp || 'Active'}*
+• Target (2.2R): *$${info.tp || 'Active'}*
 
 ${footerNote}`;
 
