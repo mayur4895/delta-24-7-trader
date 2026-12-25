@@ -51,6 +51,22 @@ function normalizeStrategyId(raw) {
     ) {
         return 'SD_FVG_BOS_15M';
     }
+    if (
+        clean === 'AMT_CRYPTO_15M' ||
+        clean === 'AMT_KMER_15M' ||
+        clean === 'KMER_AMT_15M' ||
+        clean === 'AMT_ORDERFLOW_15M' ||
+        clean === 'AMT_CRYPTO'
+    ) {
+        return 'AMT_CRYPTO_15M';
+    }
+    if (
+        clean === 'METALS_LDN_NY_15M' ||
+        clean === 'METALS_SD_15M' ||
+        clean === 'GOLD_SILVER_15M'
+    ) {
+        return 'METALS_LDN_NY_15M';
+    }
     return 'PURE_SUPPLY_DEMAND_15M';
 }
 

@@ -215,7 +215,9 @@ function isWithinPreAlertExecutionWindow(activeStrategy, nowMs = Date.now()) {
     const strat = String(activeStrategy || '').toUpperCase();
     if (
         strat === 'PURE_SUPPLY_DEMAND_15M' ||
-        strat === 'SD_FVG_BOS_15M'
+        strat === 'SD_FVG_BOS_15M' ||
+        strat === 'AMT_CRYPTO_15M' ||
+        strat === 'METALS_LDN_NY_15M'
     ) {
         return (nowMs % 900000) >= (13 * 60 * 1000);
     }
@@ -423,7 +425,11 @@ function formatApproachingZoneMessage(setup) {
 
     const actionNote = setup.activeStrategy === 'SD_FVG_BOS_15M'
         ? 'Action: *Price is inside a fresh 4H/1H/15M S&D + FVG Imbalance + BOS pocket. Auto-execution triggers on calm 15M Body-Engulfing confirmation (1:1.5 Book + 1:2.2 TP).*'
-        : 'Action: *Price is tapping a fresh 15M/1H Supply or Demand zone (or VAL/VAH pierce). Auto-execution triggers on 15M rejection close (1:1.5 Book + 1:2.2 TP).*';
+        : setup.activeStrategy === 'AMT_CRYPTO_15M'
+            ? 'Action: *BTC/ETH/XRP entered 0.618–0.886 Fib Discount/Premium + <=24H POC zone (London+NY). Auto-execution triggers on Absorption + Dominance Flip (1:1.5 Book + 1:2.2 TP).*'
+            : setup.activeStrategy === 'METALS_LDN_NY_15M'
+                ? 'Action: *Gold/Silver is tapping a fresh London+NY S&D or VAL/VAH zone (SL 0.65%–1.15%). Auto-execution/alert triggers on 15M rejection close (1:1.5 Book + 1:2.2 TP).*'
+                : 'Action: *Price is tapping a fresh 15M/1H Supply or Demand zone (or VAL/VAH pierce). Auto-execution triggers on 15M rejection close (1:1.5 Book + 1:2.2 TP).*';
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
