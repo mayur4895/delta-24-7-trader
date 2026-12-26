@@ -3276,6 +3276,9 @@ class StrategyScanner {
             const rd = Math.min(fill * 0.022, Math.max(fill * 0.015, dist));
             const sl = parseFloat((side === 'BUY' ? fill - rd : fill + rd).toFixed(4));
             const tp = parseFloat((side === 'BUY' ? fill + rd * 2.0 : fill - rd * 2.0).toFixed(4));
+            const actualRisk = Math.abs(fill - sl);
+            const actualReward = Math.abs(tp - fill);
+            if (!(actualRisk > 0) || (actualReward / actualRisk) < 1.99) return;
             setupStatus = status;
             setupStatusLabel = label;
             targetZone = {
@@ -4615,14 +4618,25 @@ class StrategyScanner {
                           }
                       ];
 
+            // Strict Minimum 1:2.0 Risk-to-Reward Guard: NEVER give or execute a trade below 1:2.0
+            const liveRiskDist = zone.side === 'BUY' ? (triggerPrice - zone.sl) : (zone.sl - triggerPrice);
+            const liveRewardDist = zone.side === 'BUY' ? (zone.tp - triggerPrice) : (triggerPrice - zone.tp);
+            const liveActualRrr = liveRiskDist > 0 ? parseFloat((liveRewardDist / liveRiskDist).toFixed(2)) : 0;
+            if (!(liveRiskDist > 0 && liveRewardDist > 0) || liveActualRrr < 2.0) {
+                this.logMessage(
+                    `⏭️ [SKIPPED < 1:2.0 RRR - ${sym}] Live R:R is 1:${liveActualRrr.toFixed(2)} (< minimum 1:2.0). No trade given.`
+                );
+                return;
+            }
+
             this.logMessage(
-                `🔥 [${triggerSource} - ${sym}] Signal triggered (${zone.type} @ $${zone.entryLimit}, Live: $${triggerPrice})! Executing across ${targetAccounts.length} active account(s)...`
+                `🔥 [${triggerSource} - ${sym}] Signal triggered (${zone.type} @ $${zone.entryLimit}, Live: $${triggerPrice}, R:R 1:${liveActualRrr.toFixed(2)})! Executing across ${targetAccounts.length} active account(s)...`
             );
 
             const execAlertKey = `${zoneKey}_EXECUTED`;
             const lastExec = this.alertedZones.get(execAlertKey);
             const canAlert = !lastExec || (nowMs - lastExec) > (12 * 60 * 60 * 1000);
-            const rrrText = zone.rrrLabel || '1:4.0';
+            const rrrText = zone.rrrLabel || '1:2.0';
 
             await Promise.all(
                 targetAccounts.map(async (acct) => {
@@ -5110,7 +5124,7 @@ class StrategyScanner {
             balance = balRes.success ? balRes.available_balance : 0;
         }
 
-        const rrrTarget = Number(zone.rrrNum) || 4.0;
+        const rrrTarget = Number(zone.rrrNum) || 2.0;
         const payload = {
             symbol: sym,
             side: zone.side,

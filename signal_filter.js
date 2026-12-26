@@ -64,8 +64,11 @@ function checkDailyLimit() {
 function calculateBracketTargets(side, entryPrice, stopLoss, rrrMultiplier = DEFAULT_RRR) {
     const sideNorm = side.toUpperCase();
     const parsedRrr = parseFloat(rrrMultiplier);
-    // Strict RRR bounds: Minimum 1:2, Maximum 1:4 (Default 1:3)
-    if (isNaN(parsedRrr) || parsedRrr < MIN_RRR || parsedRrr > MAX_RRR) {
+    // Strict RRR gate: Anything below 1:2.0 must NEVER be given a trade
+    if (!isNaN(parsedRrr) && parsedRrr < MIN_RRR) {
+        throw new Error(`BELOW_MIN_RRR: Requested R:R (1:${parsedRrr}) is strictly less than minimum 1:${MIN_RRR} — no trade given.`);
+    }
+    if (isNaN(parsedRrr) || parsedRrr > MAX_RRR) {
         rrrMultiplier = DEFAULT_RRR;
     } else {
         rrrMultiplier = parsedRrr;
@@ -166,12 +169,20 @@ function processSignal({
     let finalTp = bracket.takeProfit;
     let finalRrr = bracket.rrr;
 
-    // If signal provided its own TP, keep it if within 1:2..1:4; if live fill shifted RRR out of bounds,
-    // dynamically re-anchor TP at target RRR (bracket.takeProfit) so valid deeper zone fills aren't rejected.
+    // Strictly enforce >= 1:2.0 minimum Risk-to-Reward: NEVER give a trade if R:R is below 1:2.0
     if (takeProfit != null && takeProfit > 0) {
-        const rewardDist = Math.abs(takeProfit - entryPrice);
+        const isBuySide = side.toUpperCase() === 'BUY' || side.toUpperCase() === 'LONG';
+        const validDir = isBuySide ? (takeProfit > entryPrice) : (takeProfit < entryPrice);
+        const rewardDist = validDir ? Math.abs(takeProfit - entryPrice) : 0;
         const actualRrr = parseFloat((rewardDist / bracket.riskDist).toFixed(2));
-        if (actualRrr >= MIN_RRR && actualRrr <= MAX_RRR) {
+        if (!validDir || actualRrr < MIN_RRR) {
+            return {
+                status: 'REJECTED',
+                reason: `BELOW_MIN_RRR: Setup R:R (1:${actualRrr}) is strictly less than minimum 1:${MIN_RRR} — no trade given.`,
+                timestamp_utc: utcNow
+            };
+        }
+        if (actualRrr <= MAX_RRR) {
             finalTp = takeProfit;
             finalRrr = actualRrr;
         }
