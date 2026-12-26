@@ -54,7 +54,7 @@ const {
 
 function isGoldOrSilverAsset(sym) {
     const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'GOLD';
+    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SILVERUSD' || clean === 'GOLD' || clean === 'SILVER';
 }
 
 class StrategyScanner {
@@ -3235,10 +3235,12 @@ class StrategyScanner {
 
         const normSym = String(targetSymbol || '').toUpperCase();
         const isBtc = normSym.startsWith('BTC');
+        const isMetal = isGoldOrSilverAsset(normSym);
+        const useBtcGuard = !isBtc && !isMetal;
         const trend4h = this.computeQuantora4HTrend(candles15m, closedIdx);
-        const btc4hTrend = isBtc ? trend4h : await this.getBtc4hTrend();
-        const btcAllowsLong = isBtc || btc4hTrend !== 'BEARISH';
-        const btcAllowsShort = isBtc || btc4hTrend !== 'BULLISH';
+        const btc4hTrend = useBtcGuard ? await this.getBtc4hTrend() : null;
+        const btcAllowsLong = !useBtcGuard || btc4hTrend !== 'BEARISH';
+        const btcAllowsShort = !useBtcGuard || btc4hTrend !== 'BULLISH';
 
         let avgVol = 0;
         for (let k = Math.max(0, closedIdx - 20); k < closedIdx; k++) avgVol += (candles15m[k].volume || 0);
@@ -3402,11 +3404,12 @@ class StrategyScanner {
 
         const pocTxt = vpBig ? `$${vpBig.poc.toFixed(2)}` : 'N/A';
         const deltaStr = `${dr >= 0 ? '+' : ''}${(dr * 100).toFixed(0)}%`;
+        const corrCtx = isMetal ? 'Gold/Silver Independent' : isBtc ? 'BTC Primary' : `BTC:${btc4hTrend}`;
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
             : targetZone && setupStatus === 'READY_FOR_EXECUTION'
-                ? `Quantora ${targetZone.type} (${targetZone.side}): 4H ${trend4h} + BTC ${btc4hTrend} + Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
-                : `Quantora (${trend4h} | BTC:${btc4hTrend}): ${bullGaps.filter(g => !g.mitigated).length} Bull & ${bearGaps.filter(g => !g.mitigated).length} Bear Gaps | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
+                ? `Quantora ${targetZone.type} (${targetZone.side}): 4H ${trend4h} | ${corrCtx} | Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
+                : `Quantora (${trend4h} | ${corrCtx}): ${bullGaps.filter(g => !g.mitigated).length} Bull & ${bearGaps.filter(g => !g.mitigated).length} Bear Gaps | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
 
         const payload15M = {
             symbol: targetSymbol,
