@@ -41,37 +41,10 @@ let runtimeTrader2Override = null; // Synced Trader #2 API credentials persisted
 let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persisted in Postgres across Render restarts
 
 function normalizeStrategyId(raw) {
+    // Extensible registry: currently unified on single Quantora strategy (ready for future multi-strategy expansion)
     const clean = String(raw || '').trim().toUpperCase();
-    if (
-        clean === 'SD_FVG_BOS_15M' ||
-        clean === 'SD_FVG_BOS' ||
-        clean === 'PAT_SD_FVG_15M' ||
-        clean === 'FVG_BOS_15M' ||
-        clean === 'INSTITUTIONAL_SD_FVG'
-    ) {
-        return 'SD_FVG_BOS_15M';
-    }
-    if (
-        clean === 'AMT_CRYPTO_15M' ||
-        clean === 'AMT_KMER_15M' ||
-        clean === 'KMER_AMT_15M' ||
-        clean === 'AMT_ORDERFLOW_15M' ||
-        clean === 'AMT_CRYPTO'
-    ) {
-        return 'AMT_CRYPTO_15M';
-    }
-    if (
-        clean === 'PATTERN_LIQUIDITY_15M' ||
-        clean === 'PATTERN_LIQ_15M' ||
-        clean === 'CHART_PATTERNS_15M' ||
-        clean === 'PATTERNS_LIQUIDITY' ||
-        clean === 'METALS_LDN_NY_15M' ||
-        clean === 'METALS_SD_15M' ||
-        clean === 'GOLD_SILVER_15M'
-    ) {
-        return 'PATTERN_LIQUIDITY_15M';
-    }
-    return 'PURE_SUPPLY_DEMAND_15M';
+    if (clean === 'QUANTORA_LIQ_IMB_15M') return 'QUANTORA_LIQ_IMB_15M';
+    return 'QUANTORA_LIQ_IMB_15M';
 }
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
@@ -113,9 +86,9 @@ function loadConfig() {
         },
         risk: {
             max_daily_trades: 'unlimited',
-            default_rrr: 3,
-            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'PURE_SUPPLY_DEMAND_15M'),
-            capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 5.0,
+            default_rrr: 4,
+            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'QUANTORA_LIQ_IMB_15M'),
+            capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 2.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
             half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',
             dynamic_tp_extension: process.env.DYNAMIC_TP_EXTENSION === 'true'
@@ -375,7 +348,7 @@ async function loadActiveTradingAccountsFromDb() {
                     api_secret: decSecret,
                     environment: baseConf.delta?.environment || 'live_india',
                     max_leverage: Number(row.maxLeverage) || Number(baseConf.risk?.max_leverage_cap) || 50,
-                    capital_risk_percent: Number(row.capitalRiskPercent) || Number(baseConf.risk?.capital_risk_percent) || 5.0
+                    capital_risk_percent: Number(row.capitalRiskPercent) || Number(baseConf.risk?.capital_risk_percent) || 2.0
                 });
             }
         } catch (err) {
@@ -401,7 +374,7 @@ async function loadActiveTradingAccountsFromDb() {
             api_secret: baseConf.delta.api_secret,
             environment: baseConf.delta.environment || 'live_india',
             max_leverage: Number(adminFallbackUser?.maxLeverage) || Number(baseConf.risk?.max_leverage_cap) || 50,
-            capital_risk_percent: Number(adminFallbackUser?.capitalRiskPercent) || Number(baseConf.risk?.capital_risk_percent) || 5.0
+            capital_risk_percent: Number(adminFallbackUser?.capitalRiskPercent) || Number(baseConf.risk?.capital_risk_percent) || 2.0
         });
     }
 
@@ -427,7 +400,7 @@ async function loadActiveTradingAccountsFromDb() {
             api_secret: traderFallbackSecret,
             environment: runtimeTrader2Override?.environment || baseConf.delta?.environment || 'live_india',
             max_leverage: Number(traderFallbackUser?.maxLeverage) || Number(baseConf.risk?.max_leverage_cap) || 50,
-            capital_risk_percent: Number(traderFallbackUser?.capitalRiskPercent) || Number(baseConf.risk?.capital_risk_percent) || 5.0
+            capital_risk_percent: Number(traderFallbackUser?.capitalRiskPercent) || Number(baseConf.risk?.capital_risk_percent) || 2.0
         });
     }
 
@@ -539,8 +512,10 @@ const productCache = {
     'SOLUSD': 14823,
     'PAXGUSD': 123006, // PAX Gold Token Perpetual
     'XAUTUSD': 131253, // Tether Gold Token Perpetual
+    'SILVERUSD': 170344, // Silver Perpetual Futures (Delta India)
     'GOLD': 123006,
-    'XAUUSD': 123006
+    'XAUUSD': 123006,
+    'XAGUSD': 170344
 };
 
 // Contract multipliers
@@ -551,8 +526,10 @@ const contractMultipliers = {
     'SOLUSD': 0.1,    // 1 contract = 0.1 SOL (~$7.10 notional)
     'PAXGUSD': 0.001, // 1 contract = 0.001 PAXG (~$3.55 notional)
     'XAUTUSD': 0.001, // 1 contract = 0.001 XAUT (~$3.55 notional)
+    'SILVERUSD': 0.1, // 1 contract = 0.1 Silver (~$4.28 notional)
     'GOLD': 0.001,
-    'XAUUSD': 0.001
+    'XAUUSD': 0.001,
+    'XAGUSD': 0.1
 };
 
 function getContractMultiplier(symbol) {
@@ -574,7 +551,9 @@ const maxExchangeLeverage = {
     'ETHUSD': 100,
     'XRPUSD': 50,
     'PAXGUSD': 50,
+    'SILVERUSD': 50,
     'XAUUSD': 50,
+    'XAGUSD': 50,
     'GOLD': 50
 };
 
@@ -620,16 +599,20 @@ function evaluateLiquidationGuard({
     };
 }
 
-function calculateAdaptiveLeverage(notionalValue, accountBalance, requestedLeverage = 10, symbol = 'BTCUSD', maxSafeLeverage = null) {
+function calculateAdaptiveLeverage(notionalValue, accountBalance, requestedLeverage = 1, symbol = 'BTCUSD', maxSafeLeverage = null) {
     const cleanSym = (symbol || 'BTCUSD').toUpperCase().replace('XAUUSD', 'PAXGUSD').replace('GOLD', 'PAXGUSD');
     const exchangeLimit = maxExchangeLeverage[cleanSym] || 50;
     const effectiveLimit = (maxSafeLeverage && maxSafeLeverage > 0)
         ? Math.min(exchangeLimit, maxSafeLeverage)
         : exchangeLimit;
 
-    // Rule 1: If 1 lot can fit within safe leverage steps <= 50x, prefer lowest step keeping margin <= 90% balance
-    const standardSteps = [10, 15, 20, 25, 30, 40, 50];
-    let startIdx = standardSteps.findIndex(l => l >= (requestedLeverage || 10));
+    // 1x when margin is sufficient without leverage; otherwise step up minimally within safe liquidation limit
+    if (accountBalance > 0 && notionalValue <= accountBalance * 0.90) {
+        return 1;
+    }
+
+    const standardSteps = [1, 2, 3, 5, 10, 15, 20, 25, 30, 40, 50];
+    let startIdx = standardSteps.findIndex(l => l >= (requestedLeverage || 1));
     if (startIdx === -1) startIdx = 0;
 
     for (let i = startIdx; i < standardSteps.length; i++) {
@@ -641,7 +624,13 @@ function calculateAdaptiveLeverage(notionalValue, accountBalance, requestedLever
         }
     }
 
-    // Rule 2: Step up within safe leverage limit (or 75x/100x ONLY when SL is tight enough to stay inside liquidation)
+    if (accountBalance > 0 && effectiveLimit > 0) {
+        const exactMin = Math.ceil(notionalValue / (accountBalance * 0.90));
+        if (exactMin >= 1 && exactMin <= effectiveLimit) {
+            return exactMin;
+        }
+    }
+
     const upperSteps = [];
     if (effectiveLimit < 75 && effectiveLimit > 0) upperSteps.push(effectiveLimit);
     if (effectiveLimit >= 75) upperSteps.push(75);
@@ -653,7 +642,7 @@ function calculateAdaptiveLeverage(notionalValue, accountBalance, requestedLever
         }
     }
 
-    return Math.min(effectiveLimit, 100);
+    return Math.max(1, Math.min(effectiveLimit, 100));
 }
 
 function setDeltaProductLeverage(host, productId, leverage, config) {
@@ -1147,62 +1136,80 @@ async function handleTradeSignal(signalData, accountOverride = null) {
         return results;
     }
 
-    // 3. Pre-Trade Sizing & Balance Safety Verification with Adaptive Leverage
+    // 3. Pre-Trade Sizing & Balance Safety Verification with 2% Default Risk + Auto Single-Lot Scaling
     const multiplier = getContractMultiplier(signalData.symbol || 'XRPUSD');
     const entryPrice = filterResult.trade_details.entry_price;
     const stopLoss = filterResult.trade_details.stop_loss;
-    let leverage = parseInt(signalData.leverage || 10);
+    const singleNotional = entryPrice * multiplier;
+    const maxLevCapAccount = accountOverride?.max_leverage ? Number(accountOverride.max_leverage) : (config.risk?.max_leverage_cap ? Number(config.risk.max_leverage_cap) : 50);
+    let leverage = parseInt(signalData.leverage || 1, 10);
     const clientBalance = parseFloat(signalData.account_balance || 0);
-    const riskPct = (config.risk && config.risk.capital_risk_percent) ? parseFloat(config.risk.capital_risk_percent) : 5.0;
+    const riskPct = signalData.capital_risk_percent
+        ? parseFloat(signalData.capital_risk_percent)
+        : (config.risk && config.risk.capital_risk_percent)
+            ? parseFloat(config.risk.capital_risk_percent)
+            : 2.0;
 
     let lotSize = parseInt(signalData.size || 1, 10);
     const riskDistance = Math.abs(entryPrice - stopLoss);
     const riskPerContract = riskDistance * multiplier;
 
-    // Dynamic lot sizing targeting 4% to 5% risk on capital
+    const preGuard = evaluateLiquidationGuard({
+        entryPrice,
+        stopLoss,
+        side: filterResult.trade_details.side,
+        lotSize: 1,
+        multiplier,
+        leverage: maxLevCapAccount,
+        availableBalance: clientBalance
+    });
+    const safeLevCap = Math.max(1, Math.min(maxLevCapAccount, preGuard.maxSafeLeverage));
+
+    let autoRiskAdjusted = false;
+    // Dynamic lot sizing targeting configured risk (2% default, accepts higher user risk) with 1-lot low-margin floor
     if (clientBalance > 0 && riskPerContract > 0 && !signalData.fixed_size) {
         const allowedRiskUsd = clientBalance * (riskPct / 100);
         const dynamicLots = Math.floor(allowedRiskUsd / riskPerContract);
-        lotSize = Math.max(1, dynamicLots);
+        if (dynamicLots >= 1) {
+            const maxAffordableLots = Math.max(1, Math.floor((clientBalance * 0.90 * safeLevCap) / Math.max(1e-8, singleNotional)));
+            lotSize = Math.min(dynamicLots, maxAffordableLots);
+        } else {
+            // Margin / risk budget at default 2% is smaller than 1 contract's SL risk -> force 1 min lot & auto-adjust leverage/risk
+            lotSize = 1;
+            autoRiskAdjusted = true;
+        }
         filterResult.trade_details.size = lotSize;
         if (filterResult.delta_exchange_payload) {
             filterResult.delta_exchange_payload.size = lotSize;
         }
     }
 
-    const notionalValue = lotSize * entryPrice * multiplier;
-    const preGuard = evaluateLiquidationGuard({
-        entryPrice,
-        stopLoss,
-        side: filterResult.trade_details.side,
-        lotSize,
-        multiplier,
-        leverage,
-        availableBalance: clientBalance
-    });
-
-    // Hybrid Option 4: Cap leverage below safe liquidation ceiling, then adapt within safe limit
+    const notionalValue = lotSize * singleNotional;
     const originalLev = leverage;
-    if (leverage > preGuard.maxSafeLeverage) {
-        leverage = preGuard.maxSafeLeverage;
-    }
-
     let adaptiveInfo = null;
-    if (clientBalance > 0 && (notionalValue / leverage) > (clientBalance * 0.90)) {
-        leverage = calculateAdaptiveLeverage(
+    if (clientBalance > 0) {
+        const neededLev = calculateAdaptiveLeverage(
             notionalValue,
             clientBalance,
-            Math.min(originalLev, preGuard.maxSafeLeverage),
+            1,
             signalData.symbol || 'BTCUSD',
-            preGuard.maxSafeLeverage
+            safeLevCap
         );
-        adaptiveInfo = {
-            adjusted: true,
-            original_leverage: `${originalLev}x`,
-            adapted_leverage: `${leverage}x`,
-            max_safe_leverage: `${preGuard.maxSafeLeverage}x`,
-            reason: `Capital ($${clientBalance.toFixed(2)}) is low. Adjusted leverage safely to ${leverage}x (capped <= ${preGuard.maxSafeLeverage}x so SL sits inside liquidation).`
-        };
+        leverage = Math.min(neededLev, safeLevCap);
+        if (leverage !== originalLev || autoRiskAdjusted) {
+            adaptiveInfo = {
+                adjusted: true,
+                original_leverage: `${originalLev}x`,
+                adapted_leverage: `${leverage}x`,
+                max_safe_leverage: `${safeLevCap}x`,
+                auto_min_lot_risk_adjusted: autoRiskAdjusted,
+                reason: leverage === 1
+                    ? `Sufficient margin ($${clientBalance.toFixed(2)}) for ${lotSize} lot(s) at 1x leverage without borrowing.`
+                    : `Auto-adjusted leverage to ${leverage}x (safe <= ${safeLevCap}x) for ${lotSize} lot(s) within $${clientBalance.toFixed(2)} balance.`
+            };
+        }
+    } else if (leverage > preGuard.maxSafeLeverage) {
+        leverage = preGuard.maxSafeLeverage;
     }
 
     const liqGuard = evaluateLiquidationGuard({
@@ -1217,6 +1224,7 @@ async function handleTradeSignal(signalData, accountOverride = null) {
 
     const requiredMargin = notionalValue / leverage;
     const dollarRisk1R = liqGuard.dollarRisk1R;
+    const effectiveRiskPct = clientBalance > 0 ? parseFloat(((dollarRisk1R / clientBalance) * 100).toFixed(2)) : riskPct;
     const dollarReward3R = lotSize * Math.abs(filterResult.trade_details.take_profit - entryPrice) * multiplier;
 
     const marginSafety = {
@@ -1229,7 +1237,9 @@ async function handleTradeSignal(signalData, accountOverride = null) {
         sl_distance_pct: parseFloat((liqGuard.slPct * 100).toFixed(2)),
         est_liq_distance_pct: parseFloat((liqGuard.estLiqDistPct * 100).toFixed(2)),
         adaptive_leverage: adaptiveInfo,
-        capital_risk_percent: `${riskPct}%`,
+        configured_risk_percent: `${riskPct}%`,
+        capital_risk_percent: `${effectiveRiskPct}%`,
+        auto_risk_adjusted: autoRiskAdjusted,
         target_risk_usd: parseFloat((clientBalance * (riskPct / 100)).toFixed(2)),
         required_margin_usd: parseFloat(requiredMargin.toFixed(2)),
         dollar_risk_1r: parseFloat(dollarRisk1R.toFixed(2)),

@@ -185,6 +185,7 @@ function isGoldOrSilverAsset(sym) {
 const ASSET_PROXIMITY_PCT_MAP = {
     BTCUSD: 0.04,
     PAXGUSD: 0.05,
+    SILVERUSD: 0.07,
     XAUUSD: 0.05,
     GOLD: 0.05,
     ETHUSD: 0.06,
@@ -212,13 +213,8 @@ function getAssetProximityPct(sym) {
  * - MERGE_SMC_PLUS_SHARK (instant WS touch): anytime price reaches tight proximity
  */
 function isWithinPreAlertExecutionWindow(activeStrategy, nowMs = Date.now()) {
-    const strat = String(activeStrategy || '').toUpperCase();
-    if (
-        strat === 'PURE_SUPPLY_DEMAND_15M' ||
-        strat === 'SD_FVG_BOS_15M' ||
-        strat === 'AMT_CRYPTO_15M' ||
-        strat === 'PATTERN_LIQUIDITY_15M'
-    ) {
+    // 15M candle-close strategy: send pre-alert in last 2 minutes before candle close
+    if (activeStrategy) {
         return (nowMs % 900000) >= (13 * 60 * 1000);
     }
     return true;
@@ -423,13 +419,7 @@ function formatApproachingZoneMessage(setup) {
         hour12: true 
     }) + ' IST';
 
-    const actionNote = setup.activeStrategy === 'SD_FVG_BOS_15M'
-        ? 'Action: *Price is inside a fresh 4H/1H/15M S&D + FVG Imbalance + BOS pocket. Auto-execution triggers on calm 15M Body-Engulfing confirmation (1:1.5 Book + 1:2.2 TP).*'
-        : setup.activeStrategy === 'AMT_CRYPTO_15M'
-            ? 'Action: *BTC/ETH/XRP entered 0.618–0.886 Fib Discount/Premium + <=24H POC zone (24/7 Automated). Auto-execution triggers on Absorption + Dominance Flip (SL 1.4%–2.1%, +2.0R Lock -> 1:3.0 TP).*'
-            : setup.activeStrategy === 'PATTERN_LIQUIDITY_15M'
-                ? 'Action: *Real-time Chart Pattern (Double Top/Bottom, H&S/QM, SFP Sweep, or Liquidity BOS) is aligned at key structure. Auto-execution triggers on 15M Delta confirmation (+2.0R Lock -> 1:3.0 TP).*'
-                : 'Action: *Price is tapping a fresh 15M/1H Supply or Demand zone (or VAL/VAH pierce). Auto-execution triggers on 15M rejection close (1:1.5 Book + 1:2.2 TP).*';
+    const actionNote = 'Action: *Quantora 4H Trend + Consolidation Breakout Imbalance / Liquidity BOS aligned (Mark Price tracked). Auto-execution triggers on 15M Delta confirmation (TP1 +0.50R Lock @ 1:2 -> TP2 1:4.0).*';
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
@@ -441,7 +431,7 @@ function formatApproachingZoneMessage(setup) {
 • Planned Entry: *$${entry}*
 • Planned Stop Loss: *$${sl}*
 • Planned Take Profit: *$${tp}*
-• Target RRR: *1:2.2* (Fast Intraday • 1:1.5 Partial Book)
+• Target RRR: *1:4.0* (TP1 +0.50R Lock @ 1:2.0 • TP2 1:4.0)
 • Current Price: *$${currentPrice}* (*${distPct}% from entry*)
 • ${actionNote}
 • Alert Time: *${timeIst}*`;

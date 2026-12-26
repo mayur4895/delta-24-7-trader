@@ -14,9 +14,9 @@ const path = require('path');
 const STATE_FILE = path.join(__dirname, 'daily_trades.json');
 const MAX_DAILY_TRADES = Infinity; // Unlimited trades per day
 const MIN_RRR = 2.0; // 1:2
-const MAX_RRR = 4.5; // Allow up to 1:4.5 for Squeeze Runner strategy
-const DEFAULT_RRR = 3.0; // 1:3
-const MAX_RISK_PERCENT = 2.0; // 2.0% max SL distance to keep risk tight
+const MAX_RRR = 4.5; // Allow up to 1:4.5
+const DEFAULT_RRR = 4.0; // 1:4
+const MAX_RISK_PERCENT = 2.5; // 2.5% max SL distance (fits 1.50%-2.20% SL + live slippage)
 
 function getCurrentUtcDate() {
     return new Date().toISOString().slice(0, 10); // "YYYY-MM-DD"
@@ -188,13 +188,8 @@ function processSignal({
         size
     );
 
-    const riskPct = (bracket.riskDist / entryPrice) * 100;
-    let tradeCategory = '🎯 INTRADAY';
-    let expectedDuration = '~1 to 8 Hours';
-    if (riskPct <= 0.60) {
-        tradeCategory = '⚡ SCALPING';
-        expectedDuration = '~15 to 45 Minutes';
-    }
+    const tradeCategory = '🎯 INTRADAY';
+    const expectedDuration = '~2 to 12 Hours';
 
     const tradeRecord = {
         trade_number_today: limitInfo.tradesDone + 1,
