@@ -559,96 +559,14 @@ function isSwingDisabledPayload(payload = {}) {
  * Send Stage 1 Alert: Setup Formed (Waiting for Retest)
  */
 async function sendWhatsAppSetupFormingAlert(setupData) {
-    if (!triggerSettings.enabled || !triggerSettings.stage1_setup_formed) {
-        return { skipped: true, reason: 'Stage 1 alert disabled in WhatsApp trigger settings' };
-    }
-    if (isSwingDisabledPayload(setupData)) {
-        return { skipped: true, reason: 'Swing alerts disabled' };
-    }
-    if (isGoldOrSilverAsset(setupData.symbol)) {
-        return { skipped: true, reason: 'Gold/Silver assets alert strictly at execution/entry point only' };
-    }
-    const maxProx = parseFloat(process.env.PROXIMITY_ALERT_PCT || '0.15');
-    const rawDist = setupData.distancePct !== undefined ? setupData.distancePct : setupData.distPct;
-    if (rawDist !== undefined && rawDist !== null && Number.isFinite(Number(rawDist)) && Math.abs(Number(rawDist)) > maxProx) {
-        return { skipped: true, reason: `Price distance (${rawDist}%) exceeds proximity threshold (${maxProx}%)` };
-    }
-    const symbol = setupData.symbol || 'XRPUSD';
-    const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
-    const sl = setupData.stop_loss || setupData.sl || 'N/A';
-    const side = (setupData.direction || setupData.side || 'BUY').toUpperCase();
-
-    const signature = `${symbol}_${side}_${entry}_${sl}_FORMED`;
-    const lastSent = sentSignatures.get(signature);
-    const now = Date.now();
-
-    // Deduplicate: Don't re-send the same setup formed alert for 12 hours - strictly ONE alert per zone
-    if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
-        return { skipped: true, reason: 'Setup formed alert already delivered' };
-    }
-    sentSignatures.set(signature, now);
-
-    const formatted = formatSetupFormingMessage(setupData);
-    console.log(`\n[WhatsApp Notifier] ══════════════════════════════════════════`);
-    console.log(`[WhatsApp Notifier] 🟡 Stage 1 Alert: Setup Formed on ${formatted.symbol}...`);
-
-    const results = [];
-    for (const r of activeRecipients.filter(x => x.enabled !== false)) {
-        const res = await sendOrQueueMessage(r, formatted.text, 'Stage 1 Setup Formed Alert');
-        results.push(res);
-    }
-    console.log(`[WhatsApp Notifier] ══════════════════════════════════════════\n`);
-
-    return { success: true, formatted_message: formatted.text, results };
+    return { skipped: true, reason: 'APPROACHING_ALERTS_DISABLED_CONFIRM_ONLY' };
 }
 
 /**
- * Send Stage 2 Alert: Approaching Entry Zone (Tight per-asset proximity & close to execution window)
+ * Send Stage 2 Alert: Approaching Entry Zone (Disabled: confirm-only alerts enabled)
  */
 async function sendWhatsAppApproachingZoneAlert(setupData) {
-    if (!triggerSettings.enabled || !triggerSettings.stage2_approaching) {
-        return { skipped: true, reason: 'Stage 2 alert disabled in WhatsApp trigger settings' };
-    }
-    if (isSwingDisabledPayload(setupData)) {
-        return { skipped: true, reason: 'Swing alerts disabled' };
-    }
-    const nowMs = Number.isFinite(Number(setupData.nowMs)) ? Number(setupData.nowMs) : Date.now();
-    if (setupData.activeStrategy && !isWithinPreAlertExecutionWindow(setupData.activeStrategy, nowMs)) {
-        return { skipped: true, reason: `Not yet inside close-to-execution candle window for ${setupData.activeStrategy}` };
-    }
-    const maxProx = getAssetProximityPct(setupData.symbol);
-    const rawDist = setupData.distancePct !== undefined ? setupData.distancePct : setupData.distPct;
-    if (rawDist !== undefined && rawDist !== null && Number.isFinite(Number(rawDist)) && Math.abs(Number(rawDist)) > maxProx) {
-        return { skipped: true, reason: `Price distance (${rawDist}%) exceeds ${setupData.symbol} threshold (${maxProx}%)` };
-    }
-    const symbol = setupData.symbol || 'XRPUSD';
-    const entry = setupData.entry_price || setupData.entryLimit || setupData.entry || 'N/A';
-    const sl = setupData.stop_loss || setupData.sl || 'N/A';
-    const side = (setupData.direction || setupData.side || 'BUY').toUpperCase();
-    const strategyPrefix = setupData.activeStrategy ? `${setupData.activeStrategy}_` : '';
-
-    const signature = `${strategyPrefix}${symbol}_${side}_${entry}_${sl}_APPROACHING`;
-    const lastSent = sentSignatures.get(signature);
-    const now = Date.now();
-
-    // Deduplicate: Strictly ONE approaching reminder per zone (12h cooldown) - no multiple alerts
-    if (lastSent && (now - lastSent) < (12 * 60 * 60 * 1000)) {
-        return { skipped: true, reason: 'Approaching zone reminder already delivered' };
-    }
-    sentSignatures.set(signature, now);
-
-    const formatted = formatApproachingZoneMessage(setupData);
-    console.log(`\n[WhatsApp Notifier] ══════════════════════════════════════════`);
-    console.log(`[WhatsApp Notifier] ⚡ Stage 2 Reminder Alert: Price <= 0.05% from Entry on ${formatted.symbol}...`);
-
-    const results = [];
-    for (const r of activeRecipients.filter(x => x.enabled !== false)) {
-        const res = await sendOrQueueMessage(r, formatted.text, 'Stage 2 Approaching Zone Alert');
-        results.push(res);
-    }
-    console.log(`[WhatsApp Notifier] ══════════════════════════════════════════\n`);
-
-    return { success: true, formatted_message: formatted.text, results };
+    return { skipped: true, reason: 'APPROACHING_ALERTS_DISABLED_CONFIRM_ONLY' };
 }
 
 /**

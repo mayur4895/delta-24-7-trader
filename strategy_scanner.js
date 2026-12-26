@@ -3048,23 +3048,23 @@ class StrategyScanner {
     }
 
     /**
-     * Quantora 4H Macro Trend Classifier (Zero lookahead: closed 4H candles HH/HL vs LH/LL + 12-bar 4H Mid)
+     * Quantora 4H Short-Term Trend Classifier (Zero lookahead: closed 4H 9-bar/36H Mid + recent 4v5 bar swings)
      */
     computeQuantora4HTrend(candles15m, closedIdx) {
         const h4 = this.buildHigherTfSeries(candles15m, closedIdx, 4 * 3600000);
         const hi = h4.endMap[closedIdx];
         if (hi < 20) return 'NEUTRAL';
         let hHi = -Infinity, hLo = Infinity;
-        for (let k = hi - 11; k <= hi; k++) {
+        for (let k = hi - 8; k <= hi; k++) {
             if (h4.bars[k].high > hHi) hHi = h4.bars[k].high;
             if (h4.bars[k].low < hLo) hLo = h4.bars[k].low;
         }
         let prevHi = -Infinity, prevLo = Infinity, recHi = -Infinity, recLo = Infinity;
-        for (let k = hi - 15; k <= hi - 8; k++) {
+        for (let k = hi - 9; k <= hi - 5; k++) {
             if (h4.bars[k].high > prevHi) prevHi = h4.bars[k].high;
             if (h4.bars[k].low < prevLo) prevLo = h4.bars[k].low;
         }
-        for (let k = hi - 7; k <= hi; k++) {
+        for (let k = hi - 4; k <= hi; k++) {
             if (h4.bars[k].high > recHi) recHi = h4.bars[k].high;
             if (h4.bars[k].low < recLo) recLo = h4.bars[k].low;
         }
@@ -3300,8 +3300,8 @@ class StrategyScanner {
             };
         };
 
-        // TRIGGER A (#2 Breakout Retest): Consolidation Breakout Momentum Imbalance Mitigation (works in Trend & NEUTRAL chop)
-        if ((trend4h === 'BULLISH' || trend4h === 'NEUTRAL') && btcAllowsLong && bullConfirm && pocBullOk) {
+        // TRIGGER A (#2 Breakout Retest): Consolidation Breakout Momentum Imbalance Mitigation (strict 4H trend alignment only; NEUTRAL blocked)
+        if (trend4h === 'BULLISH' && btcAllowsLong && bullConfirm && pocBullOk) {
             for (let gi = bullGaps.length - 1; gi >= 0; gi--) {
                 const g = bullGaps[gi];
                 if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > 48) continue;
@@ -3311,7 +3311,7 @@ class StrategyScanner {
                 }
             }
         }
-        if (!targetZone && (trend4h === 'BEARISH' || trend4h === 'NEUTRAL') && btcAllowsShort && bearConfirm && pocBearOk) {
+        if (!targetZone && trend4h === 'BEARISH' && btcAllowsShort && bearConfirm && pocBearOk) {
             for (let gi = bearGaps.length - 1; gi >= 0; gi--) {
                 const g = bearGaps[gi];
                 if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > 48) continue;
@@ -3372,10 +3372,10 @@ class StrategyScanner {
 
         // WATCHING: Real-Time Active Consolidation Imbalance, Trend Pullback, or Liquidity Breakout Watch Target
         if (!targetZone && !inDeadZone) {
-            const bullGapW = ((trend4h === 'BULLISH' || trend4h === 'NEUTRAL') && btcAllowsLong)
+            const bullGapW = (trend4h === 'BULLISH' && btcAllowsLong)
                 ? [...bullGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice >= g.slAnchor)
                 : null;
-            const bearGapW = ((trend4h === 'BEARISH' || trend4h === 'NEUTRAL') && btcAllowsShort)
+            const bearGapW = (trend4h === 'BEARISH' && btcAllowsShort)
                 ? [...bearGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice <= g.slAnchor)
                 : null;
             const pbBullW = (trend4h === 'BULLISH' && btcAllowsLong)
@@ -4473,37 +4473,9 @@ class StrategyScanner {
                 this.logMessage(`[TARGET - ${sym}] [${analysis.targetZone.tradeCategory || '🎯 INTRADAY'}] ${analysis.targetZone.type}: $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | Distance: ${dist}%`);
             }
 
-            const zoneKey = `${effectiveExecStrategy}_${sym}_${analysis.targetZone.side}_${analysis.targetZone.entryLimit}_${analysis.targetZone.sl}`;
-
-            // Stage 2 Approaching WhatsApp Pre-Alert (Unified per-asset threshold + execution window across all strategies)
-            if (isCloseToEntry && canAlertWindow) {
-                const approachingKey = `${zoneKey}_APPROACHING`;
-                const lastAppr = this.alertedZones.get(approachingKey);
-                if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
-                    this.alertedZones.set(approachingKey, nowMs);
-                    try {
-                        await sendWhatsAppApproachingZoneAlert({
-                            symbol: sym,
-                            activeStrategy: effectiveExecStrategy,
-                            isForexSignal: isForex,
-                            spotReferencePrice: spotRef,
-                            side: analysis.targetZone.side,
-                            direction: analysis.targetZone.side === 'BUY' ? 'LONG' : 'SHORT',
-                            tradeCategory: analysis.targetZone.tradeCategory,
-                            expectedDuration: analysis.targetZone.expectedDuration,
-                            trade_category: analysis.targetZone.tradeCategory,
-                            expected_duration: analysis.targetZone.expectedDuration,
-                            entry: analysis.targetZone.entryLimit,
-                            sl: analysis.targetZone.sl,
-                            tp: analysis.targetZone.tp,
-                            livePrice: analysis.livePrice,
-                            distancePct: dist
-                        });
-                    } catch (waErr) {
-                        console.error(`[Scanner - ${sym}] WhatsApp Approaching Alert Error:`, waErr.message);
-                    }
-                }
-            }
+            // Approaching WhatsApp alerts suppressed: notify ONLY when retest/execution triggers.
+            void isCloseToEntry;
+            void canAlertWindow;
 
             // Prune cache if it exceeds 150 entries to keep memory footprint minimal
             if (this.alertedZones.size > 150) {
@@ -5066,44 +5038,8 @@ class StrategyScanner {
 
         if (!this.isRunning || this.executingSymbols.has(sym)) return;
 
-        // Evaluate live ticks for Stage 2 approaching WhatsApp alerts only (execution strictly on 15M closed bar)
-        const execFrames = [cached.bestSetup || cached.scalp15m || cached.intraday1h].filter(Boolean);
-        for (const tf of execFrames) {
-            const z = tf.targetZone;
-            if (!z) continue;
-
-            // Trigger Stage 2 Approaching alert across all assets (isolated per strategy, tight per-asset distance + execution window)
-            const effectiveStrategy = z.strategyTag || tf.strategyTag || activeStrategy;
-            const canWarnApproaching = tf.setupStatus === 'WATCHING_QUANTORA_SETUP';
-            const dist = z.distancePct;
-            const nowMs = Date.now();
-            const proxPct = getAssetProximityPct(sym);
-            if (canWarnApproaching && dist !== null && dist !== undefined && Math.abs(dist) <= proxPct && isWithinPreAlertExecutionWindow(effectiveStrategy, nowMs)) {
-                const zoneKey = `${effectiveStrategy}_${sym}_${z.side}_${z.entryLimit}_${z.sl}`;
-                const approachingKey = `${zoneKey}_APPROACHING`;
-                const lastAppr = this.alertedZones.get(approachingKey);
-                if (!lastAppr || (nowMs - lastAppr) > (12 * 60 * 60 * 1000)) {
-                    this.alertedZones.set(approachingKey, nowMs);
-                    sendWhatsAppApproachingZoneAlert({
-                        symbol: sym,
-                        activeStrategy: effectiveStrategy,
-                        isForexSignal: isForexAnalysisSymbol(sym),
-                        spotReferencePrice: this.forexSpotPrices ? (this.forexSpotPrices.get(sym) || null) : null,
-                        side: z.side,
-                        direction: z.side === 'BUY' ? 'LONG' : 'SHORT',
-                        tradeCategory: z.tradeCategory,
-                        expectedDuration: z.expectedDuration,
-                        trade_category: z.tradeCategory,
-                        expected_duration: z.expectedDuration,
-                        entry: z.entryLimit,
-                        sl: z.sl,
-                        tp: z.tp,
-                        livePrice,
-                        distancePct: dist
-                    }).catch(() => {});
-                }
-            }
-        }
+        // Approaching live-tick WhatsApp alerts disabled: WhatsApp alerts fire strictly upon confirmed retest/execution.
+        void cached;
     }
 
     /**
