@@ -54,14 +54,14 @@ const {
 
 function isGoldOrSilverAsset(sym) {
     const clean = String(sym || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'SILVERUSD' || clean === 'GOLD' || clean === 'SILVER';
+    return clean === 'XAUUSD' || clean === 'XAGUSD' || clean === 'PAXGUSD' || clean === 'GOLD' || clean === 'SILVER';
 }
 
 class StrategyScanner {
     constructor(options = {}) {
-        const defaultSyms = ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'SILVERUSD', 'XAUUSD', 'XAGUSD'];
+        const defaultSyms = ['BTCUSD', 'ETHUSD', 'XRPUSD', 'PAXGUSD', 'XAUUSD', 'XAGUSD'];
         const rawSymbols = options.symbols || (options.symbol ? [options.symbol] : (process.env.SCAN_SYMBOLS ? process.env.SCAN_SYMBOLS.split(',') : defaultSyms));
-        const normalized = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s && s !== 'SOLUSD' && s !== 'SLVONUSD');
+        const normalized = rawSymbols.map(s => s.trim().toUpperCase()).filter(s => s && s !== 'SOLUSD' && s !== 'SLVONUSD' && s !== 'SILVERUSD');
         if (!options.symbol && process.env.DISABLE_FOREX_ALERTS !== 'true') {
             for (const fx of ['XAUUSD', 'XAGUSD']) {
                 if (!normalized.includes(fx)) normalized.push(fx);

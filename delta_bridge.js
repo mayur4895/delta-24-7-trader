@@ -605,10 +605,8 @@ const productCache = {
     'SOLUSD': 14823,
     'PAXGUSD': 123006, // PAX Gold Token Perpetual
     'XAUTUSD': 131253, // Tether Gold Token Perpetual
-    'SILVERUSD': 170344, // Silver Perpetual Futures (Delta India)
     'GOLD': 123006,
-    'XAUUSD': 123006,
-    'XAGUSD': 170344
+    'XAUUSD': 123006
 };
 
 // Contract multipliers
@@ -619,10 +617,8 @@ const contractMultipliers = {
     'SOLUSD': 0.1,    // 1 contract = 0.1 SOL (~$7.10 notional)
     'PAXGUSD': 0.001, // 1 contract = 0.001 PAXG (~$3.55 notional)
     'XAUTUSD': 0.001, // 1 contract = 0.001 XAUT (~$3.55 notional)
-    'SILVERUSD': 0.1, // 1 contract = 0.1 Silver (~$4.28 notional)
     'GOLD': 0.001,
-    'XAUUSD': 0.001,
-    'XAGUSD': 0.1
+    'XAUUSD': 0.001
 };
 
 function getContractMultiplier(symbol) {
@@ -644,9 +640,7 @@ const maxExchangeLeverage = {
     'ETHUSD': 100,
     'XRPUSD': 50,
     'PAXGUSD': 50,
-    'SILVERUSD': 50,
     'XAUUSD': 50,
-    'XAGUSD': 50,
     'GOLD': 50
 };
 
@@ -1184,6 +1178,13 @@ async function handleTradeSignal(signalData, accountOverride = null) {
         received_at: new Date().toISOString(),
         steps: {}
     };
+
+    const incomingSym = String(signalData.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (incomingSym === 'SILVERUSD' || incomingSym === 'SLVONUSD' || incomingSym === 'SOLUSD') {
+        results.verdict = 'REJECTED';
+        results.reject_reason = `ASSET_DISABLED: ${incomingSym} auto-execution is removed.`;
+        return results;
+    }
 
     const incomingCat = String(signalData.trade_category || signalData.tradeCategory || '').toUpperCase();
     const incomingTf = String(signalData.timeframe || signalData.resolution || '').toUpperCase();

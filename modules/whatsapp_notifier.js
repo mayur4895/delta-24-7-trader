@@ -185,7 +185,6 @@ function isGoldOrSilverAsset(sym) {
 const ASSET_PROXIMITY_PCT_MAP = {
     BTCUSD: 0.04,
     PAXGUSD: 0.05,
-    SILVERUSD: 0.07,
     XAUUSD: 0.05,
     GOLD: 0.05,
     ETHUSD: 0.06,
