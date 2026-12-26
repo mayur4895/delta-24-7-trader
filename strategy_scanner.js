@@ -3095,6 +3095,23 @@ class StrategyScanner {
     }
 
     /**
+     * Format clean human-readable name for each of Quantora's 3 internal sub-strategies
+     */
+    formatInternalStrategyName(patType) {
+        const key = String(patType || '').toUpperCase();
+        if (key === 'CONSOL_IMB_MITIGATION' || key === 'CONSOL_IMB_WATCH') {
+            return 'Consol Imbalance Mitigation';
+        }
+        if (key === 'TREND_PULLBACK_IMB' || key === 'TREND_PULLBACK_WATCH') {
+            return 'Trend Pullback BOS Imbalance';
+        }
+        if (key === 'MOM_LIQ_BREAK' || key === 'MOM_LIQ_BREAK_WATCH') {
+            return 'Liquidity Pool Breakout';
+        }
+        return key || 'Quantora 15M';
+    }
+
+    /**
      * Single Master Strategy: QUANTORA_LIQ_IMB_15M
      * Combines Brad Goh Course Framework + 3-Step Consolidation Breakout Momentum Imbalance Mitigation:
      * - 4H Macro Trend Filter (HH/HL vs LH/LL) + BTC Correlation Filter + 48H Volume Profile POC
@@ -3281,13 +3298,16 @@ class StrategyScanner {
             const actualRisk = Math.abs(fill - sl);
             const actualReward = Math.abs(tp - fill);
             if (!(actualRisk > 0) || (actualReward / actualRisk) < 1.99) return;
+            const subStrategyName = this.formatInternalStrategyName(patType);
             setupStatus = status;
             setupStatusLabel = label;
             targetZone = {
                 type: patType,
+                internalStrategy: patType,
+                internalStrategyName: subStrategyName,
                 side,
                 strategyTag: 'QUANTORA_LIQ_IMB_15M',
-                tradeCategory: '🎯 INTRADAY',
+                tradeCategory: `🎯 INTRADAY • ${subStrategyName}`,
                 expectedDuration: '~2 to 12 Hours',
                 entryLimit: parseFloat(fill.toFixed(4)),
                 sl,
@@ -3408,7 +3428,7 @@ class StrategyScanner {
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
             : targetZone && setupStatus === 'READY_FOR_EXECUTION'
-                ? `Quantora ${targetZone.type} (${targetZone.side}): 4H ${trend4h} | ${corrCtx} | Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
+                ? `Quantora [${targetZone.internalStrategyName || this.formatInternalStrategyName(targetZone.type)}] (${targetZone.side}): 4H ${trend4h} | ${corrCtx} | Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
                 : `Quantora (${trend4h} | ${corrCtx}): ${bullGaps.filter(g => !g.mitigated).length} Bull & ${bearGaps.filter(g => !g.mitigated).length} Bear Gaps | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
 
         const payload15M = {
@@ -3984,6 +4004,8 @@ class StrategyScanner {
             symbol: String(entry.symbol || 'UNKNOWN').toUpperCase(),
             side: String(entry.side || 'BUY').toUpperCase(),
             tradeCategory: entry.tradeCategory || '🎯 INTRADAY',
+            internalStrategy: entry.internalStrategy || null,
+            internalStrategyName: entry.internalStrategyName || null,
             entryPrice: Number(entry.entryPrice) || 0,
             stopLoss: Number(entry.stopLoss) || 0,
             takeProfit: Number(entry.takeProfit) || 0,
@@ -4530,6 +4552,11 @@ class StrategyScanner {
         this.executedZones.set(baseZoneKey, nowMs);
         this.lastComboTradeAt.set(cooldownKey, nowMs);
 
+        const subStrategyName = zone.internalStrategyName || this.formatInternalStrategyName(zone.type);
+        const richTradeCategory = zone.tradeCategory && String(zone.tradeCategory).includes(subStrategyName)
+            ? zone.tradeCategory
+            : `🎯 INTRADAY • ${subStrategyName}`;
+
         try {
             // FOREX OANDA ASSETS (XAUUSD & XAGUSD): Strictly ALERT-ONLY — NEVER auto-execute on Delta Exchange!
             // Also require live price to actually sit at the execution zone (do not alert if price already drifted away).
@@ -4563,7 +4590,9 @@ class StrategyScanner {
                         symbol: sym,
                         side: zone.side,
                         direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
-                        tradeCategory: zone.tradeCategory,
+                        tradeCategory: richTradeCategory,
+                        internalStrategy: subStrategyName,
+                        patternType: zone.type,
                         expectedDuration: zone.expectedDuration,
                         entry_price: triggerPrice,
                         stop_loss: zone.sl,
@@ -4671,7 +4700,9 @@ class StrategyScanner {
                             skipGlobalMemory: !isMasterAdmin,
                             symbol: sym,
                             side: zone.side,
-                            tradeCategory: zone.tradeCategory,
+                            tradeCategory: richTradeCategory,
+                            internalStrategy: zone.type,
+                            internalStrategyName: subStrategyName,
                             entryPrice: triggerPrice,
                             stopLoss: zone.sl,
                             takeProfit: zone.tp,
@@ -4694,7 +4725,9 @@ class StrategyScanner {
                                     symbol: sym,
                                     side: zone.side,
                                     direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
-                                    tradeCategory: zone.tradeCategory,
+                                    tradeCategory: richTradeCategory,
+                                    internalStrategy: subStrategyName,
+                                    patternType: zone.type,
                                     expectedDuration: zone.expectedDuration,
                                     entry_price: triggerPrice,
                                     stop_loss: zone.sl,
@@ -4765,7 +4798,9 @@ class StrategyScanner {
                             skipGlobalMemory: !isMasterAdmin,
                             symbol: sym,
                             side: zone.side,
-                            tradeCategory: zone.tradeCategory,
+                            tradeCategory: richTradeCategory,
+                            internalStrategy: zone.type,
+                            internalStrategyName: subStrategyName,
                             entryPrice: triggerPrice,
                             stopLoss: zone.sl,
                             takeProfit: zone.tp,
@@ -4788,7 +4823,9 @@ class StrategyScanner {
                                     symbol: sym,
                                     side: zone.side,
                                     direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
-                                    tradeCategory: zone.tradeCategory,
+                                    tradeCategory: richTradeCategory,
+                                    internalStrategy: subStrategyName,
+                                    patternType: zone.type,
                                     expectedDuration: zone.expectedDuration,
                                     entry_price: triggerPrice,
                                     stop_loss: zone.sl,
@@ -4822,7 +4859,9 @@ class StrategyScanner {
                         skipGlobalMemory: !isMasterAdmin,
                         symbol: sym,
                         side: zone.side,
-                        tradeCategory: zone.tradeCategory,
+                        tradeCategory: richTradeCategory,
+                        internalStrategy: zone.type,
+                        internalStrategyName: subStrategyName,
                         entryPrice: triggerPrice,
                         stopLoss: zone.sl,
                         takeProfit: finalTp,
@@ -4841,9 +4880,11 @@ class StrategyScanner {
                                 symbol: sym,
                                 side: zone.side,
                                 direction: zone.side === 'BUY' ? 'LONG' : 'SHORT',
-                                tradeCategory: zone.tradeCategory,
+                                tradeCategory: richTradeCategory,
+                                internalStrategy: subStrategyName,
+                                patternType: zone.type,
                                 expectedDuration: zone.expectedDuration,
-                                trade_category: zone.tradeCategory,
+                                trade_category: richTradeCategory,
                                 expected_duration: zone.expectedDuration,
                                 entry_price: triggerPrice,
                                 stop_loss: zone.sl,

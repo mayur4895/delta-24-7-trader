@@ -265,6 +265,7 @@ function formatForexMessage(payload, stage = 'TRIGGERED') {
     const directionPlain = isLong ? 'LONG' : 'SHORT';
 
     const tradeCategory = payload.tradeCategory || payload.trade_category || '🎯 INTRADAY';
+    const internalStrategy = payload.internalStrategy || payload.internal_strategy || payload.patternType || '';
     const expectedDuration = payload.expectedDuration || payload.expected_duration || '~2 to 8 Hours';
     const entry = payload.entry_price || payload.entryLimit || payload.entry || 'N/A';
     const sl = payload.stop_loss || payload.sl || 'N/A';
@@ -290,7 +291,7 @@ function formatForexMessage(payload, stage = 'TRIGGERED') {
 
 • Pair: *${meta.pair}*
 • Data Source: *${meta.feed}*
-• Trade Category: *${tradeCategory}*
+• Trade Category: *${tradeCategory}*${internalStrategy ? `\n• Internal Strategy: *${internalStrategy}*` : ''}
 • Expected Duration: *${expectedDuration}*
 • Direction: *${directionEmoji}*
 • Entry Price: *$${entry}*
@@ -332,6 +333,7 @@ function formatSetupFormingMessage(setup) {
     const directionPlain = isLong ? 'LONG' : 'SHORT';
 
     const tradeCategory = setup.tradeCategory || setup.trade_category || '🎯 INTRADAY';
+    const internalStrategy = setup.internalStrategy || setup.internal_strategy || setup.patternType || '';
     const expectedDuration = setup.expectedDuration || setup.expected_duration || '~2 to 8 Hours';
 
     const entry = setup.entry_price || setup.entryLimit || setup.entry || 'N/A';
@@ -357,7 +359,7 @@ function formatSetupFormingMessage(setup) {
 `🟡 *Delta Setup Alert: Setup Formed*
 
 • Asset: *${symbol}*
-• Trade Category: *${tradeCategory}*
+• Trade Category: *${tradeCategory}*${internalStrategy ? `\n• Internal Strategy: *${internalStrategy}*` : ''}
 • Expected Duration: *${expectedDuration}*
 • Direction: *${directionEmoji}*
 • Status: *${statusText}*
@@ -398,6 +400,7 @@ function formatApproachingZoneMessage(setup) {
     const directionPlain = isLong ? 'LONG' : 'SHORT';
 
     const tradeCategory = setup.tradeCategory || setup.trade_category || '🎯 INTRADAY';
+    const internalStrategy = setup.internalStrategy || setup.internal_strategy || setup.patternType || '';
     const expectedDuration = setup.expectedDuration || setup.expected_duration || '~2 to 8 Hours';
 
     const entry = setup.entry_price || setup.entryLimit || setup.entry || 'N/A';
@@ -424,7 +427,7 @@ function formatApproachingZoneMessage(setup) {
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
 
 • Asset: *${symbol}*
-• Trade Category: *${tradeCategory}*
+• Trade Category: *${tradeCategory}*${internalStrategy ? `\n• Internal Strategy: *${internalStrategy}*` : ''}
 • Expected Duration: *${expectedDuration}*
 • Direction: *${directionEmoji}*
 • Planned Entry: *$${entry}*
@@ -462,6 +465,7 @@ function formatTradeAlertMessage(trade) {
     const directionPlain = isLong ? 'LONG' : 'SHORT';
 
     const tradeCategory = trade.tradeCategory || trade.trade_category || '🎯 INTRADAY';
+    const internalStrategy = trade.internalStrategy || trade.internal_strategy || trade.patternType || '';
     const expectedDuration = trade.expectedDuration || trade.expected_duration || '~1 to 5 Hours';
 
     const entry = trade.entry_price || trade.entryPrice || trade.entry || trade.price || 'N/A';
@@ -520,7 +524,7 @@ function formatTradeAlertMessage(trade) {
 `${header}
 
 • Asset: *${symbol}*
-• Trade Category: *${tradeCategory}*
+• Trade Category: *${tradeCategory}*${internalStrategy ? `\n• Internal Strategy: *${internalStrategy}*` : ''}
 • Expected Duration: *${expectedDuration}*
 • Direction: *${directionEmoji}*
 • Entry: *$${entry}*
