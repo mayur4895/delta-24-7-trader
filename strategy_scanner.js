@@ -3120,7 +3120,9 @@ class StrategyScanner {
      * - Exits: SL 1.50%-2.20% beyond invalidation, TP1 +2.0R (1:2) locks +0.50R profit -> TP2 1:4.0
      * - 5Y Verified (BTC+ETH+XRP+PAXG, 2021-2026): 9,757 trades (5.35/d), +708.2R Net, 1.11 PF, positive across all assets.
      */
-    async analyzeQuantoraLiqImbMultiTimeframe(targetSymbol = this.symbol) {
+    async analyzeQuantoraLiqImbMultiTimeframe(targetSymbol = this.symbol, strategyOverride = null) {
+        const activeStrategyId = normalizeStrategyId(strategyOverride || loadConfig().risk?.active_strategy);
+        const isImbalanceOnly = activeStrategyId === 'QUANTORA_IMBALANCE_15M';
         const candles15m = await this.fetchDeltaCandles(targetSymbol, '15', 7);
         if (!Array.isArray(candles15m) || candles15m.length < 230) {
             return {
@@ -3285,7 +3287,9 @@ class StrategyScanner {
                 ? '⏳ 4H CHOP FILTER: WAITING FOR HH/HL OR LH/LL TREND'
                 : (!btcAllowsLong && trend4h === 'BULLISH') || (!btcAllowsShort && trend4h === 'BEARISH')
                     ? `🛡️ BTC CORRELATION GUARD (BTC 4H ${btc4hTrend})`
-                    : '📐 SCANNING CONSOL IMBALANCE GAP & LIQ BREAKOUT';
+                    : isImbalanceOnly
+                        ? '📐 SCANNING CONSOL IMBALANCE GAP (DEFAULT)'
+                        : '📐 SCANNING CONSOL IMBALANCE, PULLBACK & LIQ BREAKOUT';
         let targetZone = null;
 
         const makeTrade = (patType, side, slLvl, status, label, overrideEntry = null) => {
@@ -3306,7 +3310,7 @@ class StrategyScanner {
                 internalStrategy: patType,
                 internalStrategyName: subStrategyName,
                 side,
-                strategyTag: 'QUANTORA_LIQ_IMB_15M',
+                strategyTag: activeStrategyId,
                 tradeCategory: `🎯 INTRADAY • ${subStrategyName}`,
                 expectedDuration: '~2 to 12 Hours',
                 entryLimit: parseFloat(fill.toFixed(4)),
@@ -3342,8 +3346,8 @@ class StrategyScanner {
             }
         }
 
-        // TRIGGER A2 (#1 Trend Pullback): 4H-Aligned BOS Origin Imbalance Mitigation
-        if (!targetZone && trend4h === 'BULLISH' && btcAllowsLong && bullConfirm && pocBullOk) {
+        // TRIGGER A2 (#1 Trend Pullback): 4H-Aligned BOS Origin Imbalance Mitigation (Combined 3-in-1 strategy only)
+        if (!isImbalanceOnly && !targetZone && trend4h === 'BULLISH' && btcAllowsLong && bullConfirm && pocBullOk) {
             for (let pi = pbBullGaps.length - 1; pi >= 0; pi--) {
                 const g = pbBullGaps[pi];
                 if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > 48) continue;
@@ -3353,7 +3357,7 @@ class StrategyScanner {
                 }
             }
         }
-        if (!targetZone && trend4h === 'BEARISH' && btcAllowsShort && bearConfirm && pocBearOk) {
+        if (!isImbalanceOnly && !targetZone && trend4h === 'BEARISH' && btcAllowsShort && bearConfirm && pocBearOk) {
             for (let pi = pbBearGaps.length - 1; pi >= 0; pi--) {
                 const g = pbBearGaps[pi];
                 if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > 48) continue;
@@ -3364,8 +3368,8 @@ class StrategyScanner {
             }
         }
 
-        // TRIGGER B: Institutional Liquidity Pool Breakout (Major 4,3 Pivot BOS + Volume Surge)
-        if (!targetZone && trend4h === 'BULLISH' && btcAllowsLong && bullConfirm && pocBullOk && (avgVol <= 0 || (b.volume || 0) >= avgVol * 1.25)) {
+        // TRIGGER B: Institutional Liquidity Pool Breakout (Major 4,3 Pivot BOS + Volume Surge, Combined 3-in-1 strategy only)
+        if (!isImbalanceOnly && !targetZone && trend4h === 'BULLISH' && btcAllowsLong && bullConfirm && pocBullOk && (avgVol <= 0 || (b.volume || 0) >= avgVol * 1.25)) {
             for (let pi = ph.length - 1; pi >= 0; pi--) {
                 const pivot = ph[pi];
                 if (closedIdx - pivot.idx < 4 || closedIdx - pivot.idx > 32) continue;
@@ -3377,7 +3381,7 @@ class StrategyScanner {
                 }
             }
         }
-        if (!targetZone && trend4h === 'BEARISH' && btcAllowsShort && bearConfirm && pocBearOk && (avgVol <= 0 || (b.volume || 0) >= avgVol * 1.25)) {
+        if (!isImbalanceOnly && !targetZone && trend4h === 'BEARISH' && btcAllowsShort && bearConfirm && pocBearOk && (avgVol <= 0 || (b.volume || 0) >= avgVol * 1.25)) {
             for (let pi = pl.length - 1; pi >= 0; pi--) {
                 const pivot = pl[pi];
                 if (closedIdx - pivot.idx < 4 || closedIdx - pivot.idx > 32) continue;
@@ -3398,10 +3402,10 @@ class StrategyScanner {
             const bearGapW = (trend4h === 'BEARISH' && btcAllowsShort)
                 ? [...bearGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice <= g.slAnchor)
                 : null;
-            const pbBullW = (trend4h === 'BULLISH' && btcAllowsLong)
+            const pbBullW = (!isImbalanceOnly && trend4h === 'BULLISH' && btcAllowsLong)
                 ? [...pbBullGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice >= g.slAnchor)
                 : null;
-            const pbBearW = (trend4h === 'BEARISH' && btcAllowsShort)
+            const pbBearW = (!isImbalanceOnly && trend4h === 'BEARISH' && btcAllowsShort)
                 ? [...pbBearGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice <= g.slAnchor)
                 : null;
 
@@ -3413,10 +3417,10 @@ class StrategyScanner {
                 makeTrade('TREND_PULLBACK_WATCH', 'BUY', pbBullW.slAnchor, 'WATCHING_QUANTORA_SETUP', '👀 WATCHING #1 TREND PULLBACK BOS ZONE', pbBullW.top);
             } else if (pbBearW) {
                 makeTrade('TREND_PULLBACK_WATCH', 'SELL', pbBearW.slAnchor, 'WATCHING_QUANTORA_SETUP', '👀 WATCHING #1 TREND PULLBACK BOS ZONE', pbBearW.bot);
-            } else if (trend4h === 'BULLISH' && btcAllowsLong && ph.length > 0 && closedIdx - ph[ph.length - 1].idx <= 32) {
+            } else if (!isImbalanceOnly && trend4h === 'BULLISH' && btcAllowsLong && ph.length > 0 && closedIdx - ph[ph.length - 1].idx <= 32) {
                 const pH = ph[ph.length - 1].price + medRng * 0.1;
                 makeTrade('MOM_LIQ_BREAK_WATCH', 'BUY', pH - medRng * 2.0, 'WATCHING_QUANTORA_SETUP', '👀 APPROACHING 4H-ALIGNED LIQ BREAKOUT', pH);
-            } else if (trend4h === 'BEARISH' && btcAllowsShort && pl.length > 0 && closedIdx - pl[pl.length - 1].idx <= 32) {
+            } else if (!isImbalanceOnly && trend4h === 'BEARISH' && btcAllowsShort && pl.length > 0 && closedIdx - pl[pl.length - 1].idx <= 32) {
                 const pL = pl[pl.length - 1].price - medRng * 0.1;
                 makeTrade('MOM_LIQ_BREAK_WATCH', 'SELL', pL + medRng * 2.0, 'WATCHING_QUANTORA_SETUP', '👀 APPROACHING 4H-ALIGNED LIQ BREAKDOWN', pL);
             }
@@ -3433,7 +3437,7 @@ class StrategyScanner {
 
         const payload15M = {
             symbol: targetSymbol,
-            activeStrategy: 'QUANTORA_LIQ_IMB_15M',
+            activeStrategy: activeStrategyId,
             isAlertOnly: isForex,
             feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
             spotReferencePrice: spotRef,
@@ -3461,7 +3465,7 @@ class StrategyScanner {
 
         return {
             symbol: targetSymbol,
-            activeStrategy: 'QUANTORA_LIQ_IMB_15M',
+            activeStrategy: activeStrategyId,
             livePrice: currentPrice,
             trend: trend4h,
             macro4hTrend: trend4h,
@@ -3474,11 +3478,11 @@ class StrategyScanner {
     }
 
     /**
-     * Multi-Timeframe Quantora Strategy Dispatcher (Unified Single Strategy)
+     * Multi-Timeframe Quantora Strategy Dispatcher
      */
-    async analyzeMultiTimeframe(targetSymbol = this.symbol) {
+    async analyzeMultiTimeframe(targetSymbol = this.symbol, strategyOverride = null) {
         try {
-            return await this.analyzeQuantoraLiqImbMultiTimeframe(targetSymbol);
+            return await this.analyzeQuantoraLiqImbMultiTimeframe(targetSymbol, strategyOverride);
         } catch(err) {
             return {
                 symbol: targetSymbol,
@@ -3509,7 +3513,7 @@ class StrategyScanner {
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
             const maxTrackLockR = dynamicTpEnabled
                 ? 4.55
-                : activeStrategy === 'QUANTORA_LIQ_IMB_15M'
+                : (activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
                     ? 3.95
                     : (multiStepEnabled ? 1.65 : (halfShieldEnabled ? -0.45 : -999));
             const newMap = new Map();
@@ -4481,9 +4485,9 @@ class StrategyScanner {
             if (analysis.candleTime && this.last15mQuantoraEvaluated.get(sym) !== analysis.candleTime) {
                 this.last15mQuantoraEvaluated.set(sym, analysis.candleTime);
                 this.logMessage(
-                    `🚀 [QUANTORA 15M - ${sym}] ${analysis.targetZone.side} (${analysis.targetZone.type}) @ $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | ${analysis.simpleExplanation}`
+                    `🚀 [${effectiveExecStrategy} - ${sym}] ${analysis.targetZone.side} (${analysis.targetZone.type}) @ $${analysis.targetZone.entryLimit} (SL: $${analysis.targetZone.sl} | TP: $${analysis.targetZone.tp}) | ${analysis.simpleExplanation}`
                 );
-                await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, 'QUANTORA_LIQ_IMB_15M');
+                await this.processReadySignal(sym, analysis.targetZone, analysis.candleClose, effectiveExecStrategy);
             }
         } else if (analysis.targetZone) {
             const dist = analysis.targetZone.distancePct;
@@ -4664,10 +4668,34 @@ class StrategyScanner {
                         }
                     };
 
-                    const balRes = await fetchDeltaBalance(acctConfig);
+                    const [balRes, posRes] = await Promise.all([
+                        fetchDeltaBalance(acctConfig),
+                        fetchDeltaPositions(acctConfig).catch(() => ({ success: false, positions: [] }))
+                    ]);
                     const deltaBalErr = balRes.success
                         ? null
                         : (balRes.response?.error?.code || balRes.reason || balRes.error || 'DELTA_API_AUTH_FAILED');
+
+                    // Active Open Position Guard: never stack or open an opposing trade on a symbol already holding a live position
+                    const liveOpenPos = posRes?.success && Array.isArray(posRes.positions)
+                        ? posRes.positions.find(p => String(p.symbol || p.product_symbol || '').toUpperCase() === sym && Number(p.size || 0) !== 0)
+                        : null;
+                    const acctUidKey = acct.userId || 'admin';
+                    const trackedFallbackPos = !posRes?.success
+                        ? (this.trackedPositions.get(sym) || []).find(p =>
+                              String(p.lockKey || '').startsWith(`${acctUidKey}_`) && Number(p.positionSize || 0) > 0
+                          )
+                        : null;
+                    const activePosMatch = liveOpenPos || trackedFallbackPos;
+                    if (activePosMatch) {
+                        const posDir = activePosMatch.direction || (activePosMatch.side === 'BUY' ? 'LONG' : 'SHORT');
+                        const posQty = activePosMatch.size || activePosMatch.positionSize || 1;
+                        const posEntry = activePosMatch.entryPrice || 0;
+                        this.logMessage(
+                            `⏭️ [ACTIVE POSITION GUARD - ${acctLabel} - ${sym}] Already holding open ${posDir} (${posQty} lot @ $${posEntry}). Skipping ${zone.side} (${subStrategyName}) until closed.`
+                        );
+                        return;
+                    }
 
                     if (isMasterAdmin) {
                         this.lastBalanceCheck = {

@@ -41,10 +41,10 @@ let runtimeTrader2Override = null; // Synced Trader #2 API credentials persisted
 let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persisted in Postgres across Render restarts
 
 function normalizeStrategyId(raw) {
-    // Extensible registry: currently unified on single Quantora strategy (ready for future multi-strategy expansion)
     const clean = String(raw || '').trim().toUpperCase();
     if (clean === 'QUANTORA_LIQ_IMB_15M') return 'QUANTORA_LIQ_IMB_15M';
-    return 'QUANTORA_LIQ_IMB_15M';
+    if (clean === 'QUANTORA_IMBALANCE_15M') return 'QUANTORA_IMBALANCE_15M';
+    return 'QUANTORA_IMBALANCE_15M';
 }
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
@@ -87,7 +87,7 @@ function loadConfig() {
         risk: {
             max_daily_trades: 'unlimited',
             default_rrr: 2,
-            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'QUANTORA_LIQ_IMB_15M'),
+            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'QUANTORA_IMBALANCE_15M'),
             capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 2.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
             half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',
@@ -191,9 +191,13 @@ async function loadRuntimeDeltaKeysFromDb() {
                 try {
                     const parsedPolicy = JSON.parse(row.api_secret);
                     if (parsedPolicy && typeof parsedPolicy === 'object') {
+                        const isV2Policy = Number(parsedPolicy.policyVersion || 0) >= 2;
                         runtimePolicyOverride = {
                             ...parsedPolicy,
-                            active_strategy: normalizeStrategyId(parsedPolicy.active_strategy || row.api_key)
+                            policyVersion: 2,
+                            active_strategy: isV2Policy
+                                ? normalizeStrategyId(parsedPolicy.active_strategy || row.api_key)
+                                : 'QUANTORA_IMBALANCE_15M'
                         };
                         console.log(`[Delta Bridge] Loaded persistent Strategy & Risk Policy (${runtimePolicyOverride.active_strategy}) from Postgres.`);
                     }
@@ -866,6 +870,13 @@ function fetchDeltaPositions(config) {
             res.on('end', () => {
                 try {
                     const parsed = JSON.parse(data);
+                    if (res.statusCode >= 400 || parsed.success === false) {
+                        return resolve({
+                            success: false,
+                            error: (parsed.error && (parsed.error.code || parsed.error.message)) || `HTTP_${res.statusCode}`,
+                            positions: []
+                        });
+                    }
                     const raw = Array.isArray(parsed.result) ? parsed.result : [];
                     const normalized = raw
                         .filter(p => parseFloat(p.size || 0) !== 0)
@@ -2307,6 +2318,7 @@ function startServer() {
                     } else {
                         fileConf.risk.active_strategy = normalizeStrategyId(fileConf.risk.active_strategy);
                     }
+                    fileConf.risk.policyVersion = 2;
                     runtimePolicyOverride = { ...fileConf.risk };
                     try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(fileConf, null, 2)); } catch (_) {}
 
