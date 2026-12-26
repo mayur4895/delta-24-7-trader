@@ -407,10 +407,23 @@ async function loadActiveTradingAccountsFromDb() {
     return accounts;
 }
 
+let _tradeTrackingColsEnsured = false;
+async function ensureTradeTrackingColumns(pool) {
+    if (_tradeTrackingColsEnsured || !pool) return;
+    try {
+        await pool.query(`ALTER TABLE "UserStrategyConfig" ADD COLUMN IF NOT EXISTS "statsStartDate" TIMESTAMP(3)`);
+        await pool.query(`ALTER TABLE "TradeExecutionLog" ADD COLUMN IF NOT EXISTS "shadowOutcome" TEXT`);
+        await pool.query(`ALTER TABLE "TradeExecutionLog" ADD COLUMN IF NOT EXISTS "shadowExitPrice" DOUBLE PRECISION`);
+        await pool.query(`ALTER TABLE "TradeExecutionLog" ADD COLUMN IF NOT EXISTS "shadowClosedAt" TIMESTAMP(3)`);
+        _tradeTrackingColsEnsured = true;
+    } catch (_) {}
+}
+
 async function recordExecutionAuditToDb(entry) {
     const pool = getPool();
     if (!pool) return null;
     try {
+        await ensureTradeTrackingColumns(pool);
         let userId = entry.userId || null;
         if (!userId) {
             const userRes = await pool.query(
@@ -424,11 +437,16 @@ async function recordExecutionAuditToDb(entry) {
                 userId = anyRes.rows[0].id;
             }
         }
-        const rowId = `bot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const rowId = entry.id ? String(entry.id) : `bot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const rawStatus = String(entry.status || 'REJECTED').toUpperCase();
+        const isUnexecuted = rawStatus === 'REJECTED' || rawStatus === 'BLOCKED_MARGIN';
+        const hasBracket = Number(entry.entryPrice) > 0 && Number(entry.stopLoss) > 0 && Number(entry.takeProfit) > 0;
+        const shadowOutcome = entry.shadowOutcome || (isUnexecuted && hasBracket ? 'OPEN' : null);
+
         await pool.query(
             `INSERT INTO "TradeExecutionLog"
-             (id, "userId", symbol, side, "tradeCategory", "entryPrice", "stopLoss", "takeProfit", size, leverage, "deltaOrderId", status, "errorMessage", "createdAt")
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())`,
+             (id, "userId", symbol, side, "tradeCategory", "entryPrice", "stopLoss", "takeProfit", size, leverage, "deltaOrderId", status, "errorMessage", "shadowOutcome", "shadowExitPrice", "shadowClosedAt", "createdAt")
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW())`,
             [
                 rowId,
                 userId,
@@ -441,8 +459,11 @@ async function recordExecutionAuditToDb(entry) {
                 Number(entry.size) || 1,
                 Number(entry.leverage) || 10,
                 entry.deltaOrderId ? String(entry.deltaOrderId) : null,
-                String(entry.status || 'REJECTED'),
-                entry.errorMessage ? String(entry.errorMessage).slice(0, 500) : null
+                rawStatus,
+                entry.errorMessage ? String(entry.errorMessage).slice(0, 500) : null,
+                shadowOutcome,
+                entry.shadowExitPrice ? Number(entry.shadowExitPrice) : null,
+                entry.shadowClosedAt ? new Date(entry.shadowClosedAt) : null
             ]
         );
         return rowId;
@@ -452,18 +473,90 @@ async function recordExecutionAuditToDb(entry) {
     }
 }
 
-async function getRecentExecutionAuditFromDb(limit = 40) {
+async function updateShadowSignalOutcomeInDb(id, outcome, exitPrice, closedAtIso) {
+    const pool = getPool();
+    if (!pool || !id) return false;
+    try {
+        await ensureTradeTrackingColumns(pool);
+        await pool.query(
+            `UPDATE "TradeExecutionLog"
+             SET "shadowOutcome" = $2, "shadowExitPrice" = $3, "shadowClosedAt" = $4
+             WHERE id = $1`,
+            [String(id), String(outcome), Number(exitPrice) || null, closedAtIso ? new Date(closedAtIso) : new Date()]
+        );
+        return true;
+    } catch (err) {
+        console.warn('[Delta Bridge] Shadow outcome DB update warning:', err.message);
+        return false;
+    }
+}
+
+async function wipeTradeHistoryFromDb({ fromIso, userId = null, isAdmin = true } = {}) {
+    const pool = getPool();
+    const cutoff = fromIso ? new Date(fromIso) : new Date('2026-12-26T00:00:00+05:30');
+    if (!pool) return { deletedCount: 0, statsStartDate: cutoff.toISOString() };
+    try {
+        await ensureTradeTrackingColumns(pool);
+        let delRes;
+        if (isAdmin || !userId) {
+            delRes = await pool.query(
+                `DELETE FROM "TradeExecutionLog" t
+                 USING "User" u
+                 WHERE t."userId" = u.id
+                   AND (COALESCE(u.role, 'ADMIN') = 'ADMIN' OR t."userId" = 'demo_user')
+                   AND t."createdAt" < $1`,
+                [cutoff]
+            );
+            await pool.query(
+                `UPDATE "UserStrategyConfig" cfg
+                 SET "statsStartDate" = $1
+                 FROM "User" u
+                 WHERE cfg."userId" = u.id AND u.role = 'ADMIN'`,
+                [cutoff]
+            );
+        } else {
+            delRes = await pool.query(
+                `DELETE FROM "TradeExecutionLog" WHERE "userId" = $1 AND "createdAt" < $2`,
+                [userId, cutoff]
+            );
+            await pool.query(
+                `UPDATE "UserStrategyConfig" SET "statsStartDate" = $2 WHERE "userId" = $1`,
+                [userId, cutoff]
+            );
+        }
+        return { deletedCount: delRes?.rowCount || 0, statsStartDate: cutoff.toISOString() };
+    } catch (err) {
+        console.warn('[Delta Bridge] wipeTradeHistoryFromDb warning:', err.message);
+        return { deletedCount: 0, statsStartDate: cutoff.toISOString(), error: err.message };
+    }
+}
+
+async function getRecentExecutionAuditFromDb(limit = 40, customFromIso = null) {
     const pool = getPool();
     if (!pool) return [];
     try {
+        await ensureTradeTrackingColumns(pool);
+        let effectiveStart = customFromIso ? new Date(customFromIso) : null;
+        if (!effectiveStart || Number.isNaN(effectiveStart.getTime())) {
+            const cfgRes = await pool.query(
+                `SELECT c."statsStartDate" FROM "UserStrategyConfig" c
+                 INNER JOIN "User" u ON u.id = c."userId"
+                 WHERE u.role = 'ADMIN' AND c."statsStartDate" IS NOT NULL
+                 ORDER BY c."updatedAt" DESC LIMIT 1`
+            ).catch(() => ({ rows: [] }));
+            effectiveStart = cfgRes.rows[0]?.statsStartDate
+                ? new Date(cfgRes.rows[0].statsStartDate)
+                : new Date('2026-12-26T00:00:00+05:30');
+        }
         const res = await pool.query(
-            `SELECT t.id, t.symbol, t.side, t."tradeCategory", t."entryPrice", t."stopLoss", t."takeProfit", t.size, t.leverage, t."deltaOrderId", t.status, t."errorMessage", t."createdAt"
+            `SELECT t.id, t.symbol, t.side, t."tradeCategory", t."entryPrice", t."stopLoss", t."takeProfit", t.size, t.leverage, t."deltaOrderId", t.status, t."errorMessage", t."shadowOutcome", t."shadowExitPrice", t."shadowClosedAt", t."createdAt"
              FROM "TradeExecutionLog" t
              LEFT JOIN "User" u ON u.id = t."userId"
-             WHERE COALESCE(u.role, 'ADMIN') = 'ADMIN' OR t."userId" = 'demo_user'
+             WHERE (COALESCE(u.role, 'ADMIN') = 'ADMIN' OR t."userId" = 'demo_user')
+               AND t."createdAt" >= $2
              ORDER BY t."createdAt" DESC
              LIMIT $1`,
-            [Math.min(Math.max(1, Number(limit) || 40), 250)]
+            [Math.min(Math.max(1, Number(limit) || 40), 250), effectiveStart]
         );
         return res.rows;
     } catch (err) {
@@ -2531,16 +2624,50 @@ function startServer() {
         // Combined Execution & Rejection Audit Logs endpoint
         if (req.method === 'GET' && cleanPath === '/api/execution-logs') {
             const limitParam = Number(urlObj.searchParams.get('limit') || 40);
-            const dbLogs = await getRecentExecutionAuditFromDb(limitParam);
+            const fromParam = urlObj.searchParams.get('from') || (activeScanner?.statsStartIso || null);
+            const dbLogs = await getRecentExecutionAuditFromDb(limitParam, fromParam);
+            const cutoffMs = fromParam ? new Date(fromParam).getTime() : new Date('2026-12-26T00:00:00+05:30').getTime();
             const memLogs = activeScanner && Array.isArray(activeScanner.executionAuditLogs)
-                ? activeScanner.executionAuditLogs
+                ? activeScanner.executionAuditLogs.filter(x => !Number.isFinite(cutoffMs) || new Date(x.time || 0).getTime() >= cutoffMs)
+                : [];
+            const shadowSignals = activeScanner && Array.isArray(activeScanner.shadowSignals)
+                ? activeScanner.shadowSignals.filter(x => !Number.isFinite(cutoffMs) || new Date(x.time || 0).getTime() >= cutoffMs)
                 : [];
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({
                 success: true,
                 dbLogs,
-                memLogs
+                memLogs,
+                shadowSignals,
+                statsStartDate: new Date(cutoffMs).toISOString()
             }, null, 2));
+        }
+
+        // Clean / Reset Quantora Past Trade History Before Selected Date
+        if (req.method === 'POST' && cleanPath === '/api/reset-trade-history') {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, error: 'Admin PIN required to clear cloud scanner history.' }));
+            }
+            let body = '';
+            req.on('data', chunk => body += chunk);
+            req.on('end', async () => {
+                try {
+                    const parsed = JSON.parse(body || '{}');
+                    const fromIso = parsed.fromIso || (parsed.fromDate ? `${parsed.fromDate}T00:00:00+05:30` : '2026-12-26T00:00:00+05:30');
+                    const dbRes = await wipeTradeHistoryFromDb({ fromIso, isAdmin: true });
+                    if (activeScanner && typeof activeScanner.resetHistoryFrom === 'function') {
+                        activeScanner.resetHistoryFrom(fromIso);
+                    }
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true, ...dbRes }));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: false, error: e.message }));
+                }
+            });
+            return;
         }
 
         // Multi-Asset Setup Diagnostic Analyzer endpoint (Viewer & Admin)
@@ -4161,6 +4288,8 @@ module.exports = {
     evaluateLiquidationGuard,
     loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
+    updateShadowSignalOutcomeInDb,
+    wipeTradeHistoryFromDb,
     getRecentExecutionAuditFromDb,
     loadRuntimeDeltaKeysFromDb,
     normalizeStrategyId

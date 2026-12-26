@@ -32,6 +32,7 @@ const {
     evaluateLiquidationGuard,
     loadActiveTradingAccountsFromDb,
     recordExecutionAuditToDb,
+    updateShadowSignalOutcomeInDb,
     getRecentExecutionAuditFromDb,
     loadRuntimeDeltaKeysFromDb,
     normalizeStrategyId
@@ -100,7 +101,10 @@ class StrategyScanner {
         this.positionInitialTpR = new Map(); // `${userId}_${slOrderId}` -> immutable initial TP multiple (e.g. 2.5 / 2.8)
         this.livePrices = new Map(); // symbol -> latest real-time WebSocket / COMEX price
         this.forexSpotPrices = new Map(); // symbol -> OANDA/Swissquote institutional spot quote reference
-        this.executionAuditLogs = []; // in-memory history of EXECUTED + REJECTED auto-trade attempts
+        this.executionAuditLogs = []; // in-memory history of EXECUTED + REJECTED/BLOCKED auto-trade attempts
+        this.shadowSignals = []; // Unexecuted / Margin-Blocked signals tracked on Chart & checked for TP/SL Win-Rate
+        this.statsStartIso = '2026-12-26T00:00:00+05:30';
+        this.statsStartMs = new Date(this.statsStartIso).getTime();
         this.lastBalanceCheck = {
             checkedAt: null,
             success: null,
@@ -3109,6 +3113,9 @@ class StrategyScanner {
             };
         }
 
+        // Check active margin-blocked shadow signals against 15M high/low candles for accurate TP/SL win-rate
+        this.reconcileShadowSignalsWithCandles(targetSymbol, candles15m);
+
         const closedIdx = candles15m.length - 2;
         const b = candles15m[closedIdx];
         const p1 = candles15m[closedIdx - 1];
@@ -3849,9 +3856,22 @@ class StrategyScanner {
         return this.lastBalanceCheck;
     }
 
+    resetHistoryFrom(fromIso) {
+        const parsed = fromIso ? new Date(fromIso) : new Date('2026-12-26T00:00:00+05:30');
+        const cutoffMs = Number.isNaN(parsed.getTime()) ? new Date('2026-12-26T00:00:00+05:30').getTime() : parsed.getTime();
+        this.statsStartIso = new Date(cutoffMs).toISOString();
+        this.statsStartMs = cutoffMs;
+        this.executionAuditLogs = this.executionAuditLogs.filter(x => new Date(x.time || 0).getTime() >= cutoffMs);
+        this.shadowSignals = this.shadowSignals.filter(x => new Date(x.time || 0).getTime() >= cutoffMs);
+        if (this.latestStatus?.lastSignal?.time && new Date(this.latestStatus.lastSignal.time).getTime() < cutoffMs) {
+            this.latestStatus.lastSignal = null;
+        }
+        this.logMessage(`🧹 [HISTORY RESET] Tracking trades & win rate cleanly from ${this.statsStartIso}`);
+    }
+
     async loadExecutionAuditLogs() {
         try {
-            const rows = await getRecentExecutionAuditFromDb(40);
+            const rows = await getRecentExecutionAuditFromDb(150, this.statsStartIso);
             if (Array.isArray(rows) && rows.length > 0 && this.executionAuditLogs.length === 0) {
                 this.executionAuditLogs = rows.map(r => ({
                     id: r.id,
@@ -3866,35 +3886,143 @@ class StrategyScanner {
                     leverage: r.leverage,
                     orderId: r.deltaOrderId || null,
                     status: r.status,
-                    rejectReason: r.errorMessage || null
+                    rejectReason: r.errorMessage || null,
+                    shadowOutcome: r.shadowOutcome || null,
+                    shadowExitPrice: r.shadowExitPrice || null,
+                    shadowClosedAt: r.shadowClosedAt ? new Date(r.shadowClosedAt).toISOString() : null
+                }));
+                this.shadowSignals = this.executionAuditLogs.filter(r => {
+                    const st = String(r.status || '').toUpperCase();
+                    return (st === 'BLOCKED_MARGIN' || st === 'REJECTED') &&
+                        Number(r.entryPrice) > 0 && Number(r.stopLoss) > 0 && Number(r.takeProfit) > 0;
+                }).map(r => ({
+                    ...r,
+                    shadowOutcome: r.shadowOutcome || 'OPEN'
                 }));
             }
         } catch (_) {}
     }
 
+    async checkShadowSignalsOnTick(sym, livePrice) {
+        if (!Array.isArray(this.shadowSignals) || this.shadowSignals.length === 0) return;
+        const symUp = String(sym || '').toUpperCase();
+        const px = Number(livePrice);
+        if (!(px > 0)) return;
+        const nowIso = new Date().toISOString();
+        for (const sig of this.shadowSignals) {
+            if (String(sig.symbol || '').toUpperCase() !== symUp) continue;
+            if (sig.shadowOutcome && sig.shadowOutcome !== 'OPEN') continue;
+            const sl = Number(sig.stopLoss || 0);
+            const tp = Number(sig.takeProfit || 0);
+            if (!(sl > 0 && tp > 0)) continue;
+
+            let hit = null;
+            let exitPx = null;
+            if (sig.side === 'BUY') {
+                if (px <= sl) { hit = 'SL_HIT'; exitPx = sl; }
+                else if (px >= tp) { hit = 'TP_HIT'; exitPx = tp; }
+            } else {
+                if (px >= sl) { hit = 'SL_HIT'; exitPx = sl; }
+                else if (px <= tp) { hit = 'TP_HIT'; exitPx = tp; }
+            }
+            if (!hit) continue;
+            sig.shadowOutcome = hit;
+            sig.shadowExitPrice = exitPx;
+            sig.shadowClosedAt = nowIso;
+            const auditRow = this.executionAuditLogs.find(a => a.id === sig.id);
+            if (auditRow) {
+                auditRow.shadowOutcome = hit;
+                auditRow.shadowExitPrice = exitPx;
+                auditRow.shadowClosedAt = nowIso;
+            }
+            this.logMessage(`📊 [SHADOW TRACKER ${symUp}] ${sig.side} Unexecuted Signal ${hit === 'TP_HIT' ? '✅ HIT TP' : '❌ HIT SL'} @ $${exitPx}`);
+            updateShadowSignalOutcomeInDb(sig.id, hit, exitPx, nowIso).catch(() => {});
+        }
+    }
+
+    reconcileShadowSignalsWithCandles(sym, candles15m) {
+        if (!Array.isArray(this.shadowSignals) || !Array.isArray(candles15m) || candles15m.length === 0) return;
+        const symUp = String(sym || '').toUpperCase();
+        for (const sig of this.shadowSignals) {
+            if (String(sig.symbol || '').toUpperCase() !== symUp) continue;
+            if (sig.shadowOutcome && sig.shadowOutcome !== 'OPEN') continue;
+            const sl = Number(sig.stopLoss || 0);
+            const tp = Number(sig.takeProfit || 0);
+            if (!(sl > 0 && tp > 0)) continue;
+            const startMs = new Date(sig.time || 0).getTime();
+            for (const bar of candles15m) {
+                if (!bar || (Number.isFinite(startMs) && bar.time + 900000 < startMs)) continue;
+                let hit = null;
+                let exitPx = null;
+                if (sig.side === 'BUY') {
+                    if (bar.low <= sl) { hit = 'SL_HIT'; exitPx = sl; }
+                    else if (bar.high >= tp) { hit = 'TP_HIT'; exitPx = tp; }
+                } else {
+                    if (bar.high >= sl) { hit = 'SL_HIT'; exitPx = sl; }
+                    else if (bar.low <= tp) { hit = 'TP_HIT'; exitPx = tp; }
+                }
+                if (hit) {
+                    const closedIso = new Date(bar.time + 900000).toISOString();
+                    sig.shadowOutcome = hit;
+                    sig.shadowExitPrice = exitPx;
+                    sig.shadowClosedAt = closedIso;
+                    const auditRow = this.executionAuditLogs.find(a => a.id === sig.id);
+                    if (auditRow) {
+                        auditRow.shadowOutcome = hit;
+                        auditRow.shadowExitPrice = exitPx;
+                        auditRow.shadowClosedAt = closedIso;
+                    }
+                    updateShadowSignalOutcomeInDb(sig.id, hit, exitPx, closedIso).catch(() => {});
+                    break;
+                }
+            }
+        }
+    }
+
     recordExecutionAudit(entry) {
+        const rawStatus = String(entry.status || 'REJECTED').toUpperCase();
+        const isUnexecuted = rawStatus === 'BLOCKED_MARGIN' || rawStatus === 'REJECTED';
+        const hasBracket = Number(entry.entryPrice) > 0 && Number(entry.stopLoss) > 0 && Number(entry.takeProfit) > 0;
         const normalized = {
-            id: entry.id || `exec_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            id: entry.id || `bot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             time: entry.time || new Date().toISOString(),
-            symbol: entry.symbol,
-            side: entry.side,
+            symbol: String(entry.symbol || 'UNKNOWN').toUpperCase(),
+            side: String(entry.side || 'BUY').toUpperCase(),
             tradeCategory: entry.tradeCategory || '🎯 INTRADAY',
-            entryPrice: entry.entryPrice || 0,
-            stopLoss: entry.stopLoss || 0,
-            takeProfit: entry.takeProfit || 0,
+            entryPrice: Number(entry.entryPrice) || 0,
+            stopLoss: Number(entry.stopLoss) || 0,
+            takeProfit: Number(entry.takeProfit) || 0,
             size: entry.size || 1,
             leverage: entry.leverage || 10,
             orderId: entry.orderId || null,
-            status: entry.status || 'REJECTED',
+            status: rawStatus,
             rejectReason: entry.rejectReason || null,
-            triggerSource: entry.triggerSource || 'WS_REALTIME_TICK'
+            triggerSource: entry.triggerSource || 'WS_REALTIME_TICK',
+            shadowOutcome: isUnexecuted && hasBracket ? (entry.shadowOutcome || 'OPEN') : null,
+            shadowExitPrice: entry.shadowExitPrice || null,
+            shadowClosedAt: entry.shadowClosedAt || null
         };
         if (!entry.skipGlobalMemory) {
             this.executionAuditLogs.unshift(normalized);
-            if (this.executionAuditLogs.length > 50) this.executionAuditLogs.pop();
+            if (this.executionAuditLogs.length > 80) this.executionAuditLogs.pop();
+
+            if (isUnexecuted && hasBracket) {
+                const nowMs = Date.now();
+                const dup = this.shadowSignals.some(s =>
+                    s.symbol === normalized.symbol &&
+                    s.side === normalized.side &&
+                    Math.abs(nowMs - new Date(s.time || 0).getTime()) < 20 * 60 * 1000 &&
+                    Math.abs(s.entryPrice - normalized.entryPrice) / Math.max(1e-8, normalized.entryPrice) < 0.005
+                );
+                if (!dup) {
+                    this.shadowSignals.unshift({ ...normalized });
+                    if (this.shadowSignals.length > 80) this.shadowSignals.pop();
+                }
+            }
         }
 
         recordExecutionAuditToDb({
+            id: normalized.id,
             userId: entry.userId || null,
             symbol: normalized.symbol,
             side: normalized.side,
@@ -3906,7 +4034,8 @@ class StrategyScanner {
             leverage: normalized.leverage,
             deltaOrderId: normalized.orderId,
             status: normalized.status,
-            errorMessage: normalized.rejectReason
+            errorMessage: normalized.rejectReason,
+            shadowOutcome: normalized.shadowOutcome
         }).catch(() => {});
 
         return normalized;
@@ -4664,7 +4793,7 @@ class StrategyScanner {
                             takeProfit: zone.tp,
                             size: targetLots,
                             leverage: effectiveLeverage,
-                            status: 'REJECTED',
+                            status: 'BLOCKED_MARGIN',
                             rejectReason,
                             triggerSource
                         });
@@ -4893,6 +5022,8 @@ class StrategyScanner {
         if (!isForexAnalysisSymbol(sym)) {
             this.checkPositionBreakevenOnTick(sym, livePrice).catch(() => {});
         }
+        // Check active unexecuted margin-blocked shadow signals for real-time TP HIT / SL HIT
+        this.checkShadowSignalsOnTick(sym, livePrice).catch(() => {});
 
         const cached = this.symbolStatuses.get(sym);
         if (!cached) return;
@@ -5139,7 +5270,9 @@ class StrategyScanner {
             assetSummaries,
             assetReadiness,
             accountHealth: this.lastBalanceCheck,
-            executionLogs: this.executionAuditLogs,
+            executionLogs: this.executionAuditLogs.filter(x => new Date(x.time || 0).getTime() >= this.statsStartMs),
+            shadowSignals: this.shadowSignals.filter(x => new Date(x.time || 0).getTime() >= this.statsStartMs),
+            statsStartDate: this.statsStartIso,
             lastSignal: this.latestStatus.lastSignal || null,
             symbols: this.symbols,
             logs: this.logs.slice(0, 40)
