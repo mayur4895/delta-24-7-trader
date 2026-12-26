@@ -3275,7 +3275,7 @@ class StrategyScanner {
             const dist = side === 'BUY' ? fill - rawSl : rawSl - fill;
             const rd = Math.min(fill * 0.022, Math.max(fill * 0.015, dist));
             const sl = parseFloat((side === 'BUY' ? fill - rd : fill + rd).toFixed(4));
-            const tp = parseFloat((side === 'BUY' ? fill + rd * 4.0 : fill - rd * 4.0).toFixed(4));
+            const tp = parseFloat((side === 'BUY' ? fill + rd * 2.0 : fill - rd * 2.0).toFixed(4));
             setupStatus = status;
             setupStatusLabel = label;
             targetZone = {
@@ -3287,9 +3287,9 @@ class StrategyScanner {
                 entryLimit: parseFloat(fill.toFixed(4)),
                 sl,
                 tp,
-                rrrNum: 4.0,
-                rrrLabel: '1:4.0',
-                rr: 4.0,
+                rrrNum: 2.0,
+                rrrLabel: '1:2.0',
+                rr: 2.0,
                 distancePct: parseFloat((((fill - currentPrice) / Math.max(1e-8, currentPrice)) * 100).toFixed(2)),
                 poc: vpBig ? parseFloat(vpBig.poc.toFixed(4)) : null
             };
@@ -3402,7 +3402,7 @@ class StrategyScanner {
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
             : targetZone && setupStatus === 'READY_FOR_EXECUTION'
-                ? `Quantora ${targetZone.type} (${targetZone.side}): 4H ${trend4h} + BTC ${btc4hTrend} + Delta ${deltaStr} | TP1 +0.5R@1:2 -> TP2 1:4.`
+                ? `Quantora ${targetZone.type} (${targetZone.side}): 4H ${trend4h} + BTC ${btc4hTrend} + Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
                 : `Quantora (${trend4h} | BTC:${btc4hTrend}): ${bullGaps.filter(g => !g.mitigated).length} Bull & ${bearGaps.filter(g => !g.mitigated).length} Bear Gaps | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
 
         const payload15M = {
@@ -3653,51 +3653,41 @@ class StrategyScanner {
 
             let targetStep = null;
 
-            if (dynamicTpEnabled) {
-                // Option A (Just-Before-TP Extension) + Wick-Buffer Protection:
-                // Below original TP: +1.25R -> -0.15R buffer, +1.55R -> +0.20R BE, +1.95R -> +1.05R (when Multi-Step ON).
-                // Waits until 0.15R before original TP to snap SL right behind TP (-0.30R) while stepping TP out.
-                const baseTpR = item.initialTpR > 1.5 ? item.initialTpR : 2.5;
-                const preTrigger = parseFloat(Math.max(2.05, baseTpR - 0.15).toFixed(2));
-                const preLock = parseFloat(Math.max(1.90, baseTpR - 0.30).toFixed(2));
-                const firstExtTpR = parseFloat(Math.max(3.3, baseTpR + 0.8).toFixed(1));
-
-                if (liveR >= 5.5 && (item.currentLockR < 4.55 || (item.tpOrderId && item.currentTpR < 8.4))) {
-                    targetStep = { triggerR: 5.5, lockR: 4.6, tpR: 8.5, tag: 'DYN_STEP5_8_5R', label: '+5.50R Breakout -> TP 8.5R & SL +4.6R' };
-                } else if (liveR >= 4.2 && (item.currentLockR < 3.45 || (item.tpOrderId && item.currentTpR < 6.4))) {
-                    targetStep = { triggerR: 4.2, lockR: 3.5, tpR: 6.5, tag: 'DYN_STEP4_6_5R', label: '+4.20R Hit -> TP 6.5R & SL +3.5R' };
-                } else if (liveR >= 3.2 && (item.currentLockR < 2.80 || (item.tpOrderId && item.currentTpR < 4.7))) {
-                    targetStep = { triggerR: 3.2, lockR: 2.85, tpR: 4.8, tag: 'DYN_STEP3_4_8R', label: '+3.20R Hit -> TP 4.8R & SL +2.85R' };
-                } else if (liveR >= preTrigger && (item.currentLockR < (preLock - 0.05) || (item.tpOrderId && item.currentTpR < (firstExtTpR - 0.1)))) {
-                    targetStep = { triggerR: preTrigger, lockR: preLock, tpR: firstExtTpR, tag: 'DYN_STEP2_PRE_TP', label: `+${preTrigger}R Near-TP -> TP ${firstExtTpR}R & SL +${preLock}R` };
-                } else if (multiStepEnabled && liveR >= 1.95 && item.currentLockR < 1.00) {
-                    targetStep = { triggerR: 1.95, lockR: 1.05, tpR: null, tag: 'STAGE3_1_05R', label: '+1.95R Hit -> +1.05R Profit Locked' };
-                } else if (multiStepEnabled && activeStrategy === 'ICT_AMD_VP_CROWD' && liveR >= 1.35 && item.currentLockR < 0.20) {
-                    targetStep = { triggerR: 1.35, lockR: 0.25, tpR: null, tag: 'STAGE2_BE_0_25R', label: '+1.35R Hit -> +0.25R Risk-Free BE' };
-                } else if (multiStepEnabled && activeStrategy !== 'ICT_AMD_VP_CROWD' && liveR >= 1.55 && item.currentLockR < 0.15) {
-                    targetStep = { triggerR: 1.55, lockR: 0.20, tpR: null, tag: 'STAGE2_BE_0_2R', label: '+1.55R Hit -> +0.20R Risk-Free BE' };
-                } else if (multiStepEnabled && activeStrategy !== 'ICT_AMD_VP_CROWD' && liveR >= 1.25 && item.currentLockR < -0.20) {
-                    targetStep = { triggerR: 1.25, lockR: -0.15, tpR: null, tag: 'STAGE1_WICK_BUF', label: '+1.25R Hit -> -0.15R Wick-Buffer Lock' };
-                } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
-                    targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
-                }
-            } else if (multiStepEnabled) {
-                // Quantora 5-Year Verified Exits (+708.2R, PF 1.11): Hold past 1:1 noise -> lock +0.50R once TP1 (1:2 / +2.00R) hits -> ride to TP2 1:4.0
-                if (liveR >= 2.00 && item.currentLockR < 0.45) {
+            if (item.positionSize > 1) {
+                // Multi-Lot (> 1 Lot) Mode: Initial SL & TP placed at 1:2.0.
+                // Just before 1:2 (1.88R), extend exchange TP to 3.5R so all lots aren't auto-closed before partial booking;
+                // at 2.00R (1:2 complete), book 50% partial profit, lock SL at +0.50R, and extend remaining TP to 1:3.5 -> 1:4.0.
+                if (liveR >= 3.30 && this.partialBookedLocks.has(lockKey) && (item.currentLockR < 1.95 || (item.tpOrderId && item.currentTpR < 3.9))) {
+                    targetStep = {
+                        triggerR: 3.30,
+                        lockR: 2.00,
+                        tpR: 4.0,
+                        tag: 'QUANTORA_EXT_4R',
+                        label: '+3.30R Runner -> SL Locked +2.00R & TP Extended to 1:4.0'
+                    };
+                } else if (liveR >= 2.00 && !this.partialBookedLocks.has(lockKey)) {
                     targetStep = {
                         triggerR: 2.00,
                         lockR: 0.50,
-                        tag: 'TP1_LOCK_0_50R_AT_2R',
-                        label: '+2.00R (TP1 1:2) Hit -> SL Locked +0.50R to TP2 1:4.0'
+                        tpR: 3.5,
+                        partialBookAt2R: true,
+                        tag: 'QUANTORA_1_2_PARTIAL_EXT',
+                        label: '1:2.0 Booked (50% Partial) -> SL +0.50R & TP Extended to 1:3.5'
+                    };
+                } else if (liveR >= 1.88 && !this.partialBookedLocks.has(lockKey) && item.tpOrderId && item.currentTpR < 3.2) {
+                    targetStep = {
+                        triggerR: 1.88,
+                        lockR: item.currentLockR,
+                        tpR: 3.5,
+                        tag: 'QUANTORA_PRE_2R_TP_EXT',
+                        label: '+1.88R Near 1:2 -> Extending Multi-Lot TP to 1:3.5 for Partial Booking'
                     };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
-                    targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
+                    targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
-            } else {
-                // Multi-Step Trailing OFF: Keep fixed initial SL (-1R) without forcing early +1R breakeven (only optional Half-Risk Shield).
-                if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
-                    targetStep = { triggerR: 0.75, lockR: -0.5, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
-                }
+            } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
+                // Single-Lot (1 Lot): Keep fixed initial SL/TP at 1:2.0 and book full 1:2 profit cleanly
+                targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
             }
 
             if (!targetStep) continue;
@@ -3710,7 +3700,6 @@ class StrategyScanner {
             const needsSlUpdate = (item.currentLockR < targetStep.lockR - 0.05) && (isBuy ? newSl > item.currentSl : newSl < item.currentSl);
 
             const needsTpExtend = Boolean(
-                dynamicTpEnabled &&
                 targetStep.tpR &&
                 item.tpOrderId &&
                 item.currentTpR < (targetStep.tpR - 0.08)

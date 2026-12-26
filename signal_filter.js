@@ -15,7 +15,7 @@ const STATE_FILE = path.join(__dirname, 'daily_trades.json');
 const MAX_DAILY_TRADES = Infinity; // Unlimited trades per day
 const MIN_RRR = 2.0; // 1:2
 const MAX_RRR = 4.5; // Allow up to 1:4.5
-const DEFAULT_RRR = 4.0; // 1:4
+const DEFAULT_RRR = 2.0; // 1:2 minimum & default TP
 const MAX_RISK_PERCENT = 2.5; // 2.5% max SL distance (fits 1.50%-2.20% SL + live slippage)
 
 function getCurrentUtcDate() {
@@ -126,7 +126,7 @@ function processSignal({
     takeProfit = null,
     orderType = 'market',
     size = 1,
-    rrrPreference = 3,
+    rrrPreference = 2,
     commitTrade = false
 }) {
     const utcNow = getCurrentUtcTimestamp();
@@ -203,7 +203,7 @@ function processSignal({
         stop_loss: stopLoss,
         take_profit: finalTp,
         risk_distance_1r: bracket.riskDist,
-        risk_percent: parseFloat(riskPct.toFixed(2)),
+        risk_percent: parseFloat(riskPercent.toFixed(2)),
         rrr: `1:${finalRrr}`,
         size: Number(size),
         timestamp_utc: utcNow

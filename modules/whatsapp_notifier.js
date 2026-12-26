@@ -419,7 +419,7 @@ function formatApproachingZoneMessage(setup) {
         hour12: true 
     }) + ' IST';
 
-    const actionNote = 'Action: *Quantora 4H Trend + Consolidation Breakout Imbalance / Liquidity BOS aligned (Mark Price tracked). Auto-execution triggers on 15M Delta confirmation (TP1 +0.50R Lock @ 1:2 -> TP2 1:4.0).*';
+    const actionNote = 'Action: *Quantora 4H Trend + Consolidation Breakout Imbalance / Liquidity BOS aligned (Mark Price tracked). Initial SL & TP at 1:2.0; if >1 lot, 50% books @ 1:2 and extends remainder TP.*';
 
     const message = 
 `⚡ *Delta Pre-Trade Reminder: Approaching Entry Zone*
@@ -431,7 +431,7 @@ function formatApproachingZoneMessage(setup) {
 • Planned Entry: *$${entry}*
 • Planned Stop Loss: *$${sl}*
 • Planned Take Profit: *$${tp}*
-• Target RRR: *1:4.0* (TP1 +0.50R Lock @ 1:2.0 • TP2 1:4.0)
+• Target RRR: *1:2.0* (1 Lot: Book Full 1:2 • >1 Lot: Book 50% @ 1:2 & Extend TP)
 • Current Price: *$${currentPrice}* (*${distPct}% from entry*)
 • ${actionNote}
 • Alert Time: *${timeIst}*`;

@@ -86,7 +86,7 @@ function loadConfig() {
         },
         risk: {
             max_daily_trades: 'unlimited',
-            default_rrr: 4,
+            default_rrr: 2,
             active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'QUANTORA_LIQ_IMB_15M'),
             capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 2.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
@@ -1218,7 +1218,7 @@ async function handleTradeSignal(signalData, accountOverride = null) {
         takeProfit: signalData.take_profit || signalData.tp ? parseFloat(signalData.take_profit || signalData.tp) : null,
         orderType: signalData.order_type || 'market',
         size: signalData.size || 1,
-        rrrPreference: signalData.rrr || config.risk.default_rrr || 3,
+        rrrPreference: signalData.rrr || config.risk.default_rrr || 2,
         commitTrade: false
     });
 
