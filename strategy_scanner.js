@@ -3174,7 +3174,8 @@ class StrategyScanner {
         const pbBullGaps = [];
         const pbBearGaps = [];
         const consolWindows = [12, 24, 40];
-        const gapScanStart = Math.max(42, closedIdx - 48);
+        const imbMaxAge = isImbalanceOnly ? 72 : 48;
+        const gapScanStart = Math.max(42, closedIdx - imbMaxAge);
         for (let idx = gapScanStart; idx <= closedIdx; idx++) {
             const gb = candles15m[idx];
             const gp1 = candles15m[idx - 1];
@@ -3201,11 +3202,11 @@ class StrategyScanner {
                     const maxBox = wLen <= 14 ? mLoc * 6.0 : wLen <= 26 ? mLoc * 8.5 : mLoc * 11.5;
                     if (br > 0 && br <= maxBox) {
                         if (gp1.close > gp1.open && gp1.close > bxH && gb.low > gp2.high) {
-                            bullGaps.push({ ci: idx, top: gb.low, bot: gp2.high, slAnchor: Math.min(bxL, gp2.low, gp1.low), mitigated: false });
+                            bullGaps.push({ ci: idx, top: gb.low, bot: gp2.high, mid: (gb.low + gp2.high) / 2, slAnchor: Math.min(bxL, gp2.low, gp1.low), mitigated: false });
                             matchedConsol = true;
                             break;
                         } else if (gp1.close < gp1.open && gp1.close < bxL && gb.high < gp2.low) {
-                            bearGaps.push({ ci: idx, top: gp2.low, bot: gb.high, slAnchor: Math.max(bxH, gp2.high, gp1.high), mitigated: false });
+                            bearGaps.push({ ci: idx, top: gp2.low, bot: gb.high, mid: (gp2.low + gb.high) / 2, slAnchor: Math.max(bxH, gp2.high, gp1.high), mitigated: false });
                             matchedConsol = true;
                             break;
                         }
@@ -3228,12 +3229,20 @@ class StrategyScanner {
             // Mark prior gaps mitigated/invalidated strictly before closedIdx
             if (idx < closedIdx) {
                 for (const g of bullGaps) {
-                    if (!g.mitigated && idx > g.ci && (gb.close < g.slAnchor || (gb.low <= g.top && gb.close >= g.bot && gb.close > gp1.close && gb.close > gb.open))) {
+                    const touchPrice = isImbalanceOnly ? g.mid : g.top;
+                    const touchConfirm = isImbalanceOnly
+                        ? (gb.low <= touchPrice && gb.close > gp1.close && gb.close > gb.open)
+                        : (gb.low <= touchPrice && gb.close >= g.bot && gb.close > gp1.close && gb.close > gb.open);
+                    if (!g.mitigated && idx > g.ci && (gb.close < g.slAnchor || touchConfirm)) {
                         g.mitigated = true;
                     }
                 }
                 for (const g of bearGaps) {
-                    if (!g.mitigated && idx > g.ci && (gb.close > g.slAnchor || (gb.high >= g.bot && gb.close <= g.top && gb.close < gp1.close && gb.close < gp1.open))) {
+                    const touchPrice = isImbalanceOnly ? g.mid : g.bot;
+                    const touchConfirm = isImbalanceOnly
+                        ? (gb.high >= touchPrice && gb.close < gp1.close && gb.close < gb.open)
+                        : (gb.high >= touchPrice && gb.close <= g.top && gb.close < gp1.close && gb.close < gp1.open);
+                    if (!g.mitigated && idx > g.ci && (gb.close > g.slAnchor || touchConfirm)) {
                         g.mitigated = true;
                     }
                 }
@@ -3273,8 +3282,15 @@ class StrategyScanner {
         const bullConfirm = !inDeadZone && volOk && b.close > b.open && (bBody >= 0.36 || lw >= 0.35) && dr >= 0.25 && uw <= 0.26;
         const bearConfirm = !inDeadZone && volOk && b.close < b.open && (bBody >= 0.36 || uw >= 0.35) && dr <= -0.25 && lw <= 0.26;
 
+        const imbVolOk = avgVol <= 0 || (b.volume || 0) >= avgVol * (isImbalanceOnly ? 0.50 : 1.0);
+        const imbMaxOppWick = isImbalanceOnly ? 0.35 : 0.26;
+        const imbBullConfirm = !inDeadZone && imbVolOk && b.close > b.open && (bBody >= 0.36 || lw >= 0.35) && dr >= 0.25 && uw <= imbMaxOppWick;
+        const imbBearConfirm = !inDeadZone && imbVolOk && b.close < b.open && (bBody >= 0.36 || uw >= 0.35) && dr <= -0.25 && lw <= imbMaxOppWick;
+
         const pocBullOk = !vpBig || b.close >= vpBig.poc;
         const pocBearOk = !vpBig || b.close <= vpBig.poc;
+        const imbPocBullOk = isImbalanceOnly ? true : pocBullOk;
+        const imbPocBearOk = isImbalanceOnly ? true : pocBearOk;
 
         let setupStatus = inDeadZone
             ? 'WAIT_DEAD_ZONE'
@@ -3325,21 +3341,23 @@ class StrategyScanner {
         };
 
         // TRIGGER A (#2 Breakout Retest): Consolidation Breakout Momentum Imbalance Mitigation (strict 4H trend alignment only; NEUTRAL blocked)
-        if (trend4h === 'BULLISH' && btcAllowsLong && bullConfirm && pocBullOk) {
+        if (trend4h === 'BULLISH' && btcAllowsLong && imbBullConfirm && imbPocBullOk) {
             for (let gi = bullGaps.length - 1; gi >= 0; gi--) {
                 const g = bullGaps[gi];
-                if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > 48) continue;
-                if (b.low <= g.top && b.close >= g.bot && b.close > p1.close) {
+                if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > imbMaxAge) continue;
+                const tapLow = isImbalanceOnly ? Math.min(b.low, p1.low) : b.low;
+                if (tapLow <= g.top && b.close >= g.bot && b.close > p1.close) {
                     makeTrade('CONSOL_IMB_MITIGATION', 'BUY', Math.min(b.low, g.bot, g.slAnchor), 'READY_FOR_EXECUTION', '🟢 READY — BUY CONSOLIDATION IMBALANCE MITIGATION');
                     break;
                 }
             }
         }
-        if (!targetZone && trend4h === 'BEARISH' && btcAllowsShort && bearConfirm && pocBearOk) {
+        if (!targetZone && trend4h === 'BEARISH' && btcAllowsShort && imbBearConfirm && imbPocBearOk) {
             for (let gi = bearGaps.length - 1; gi >= 0; gi--) {
                 const g = bearGaps[gi];
-                if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > 48) continue;
-                if (b.high >= g.bot && b.close <= g.top && b.close < p1.close) {
+                if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > imbMaxAge) continue;
+                const tapHigh = isImbalanceOnly ? Math.max(b.high, p1.high) : b.high;
+                if (tapHigh >= g.bot && b.close <= g.top && b.close < p1.close) {
                     makeTrade('CONSOL_IMB_MITIGATION', 'SELL', Math.max(b.high, g.top, g.slAnchor), 'READY_FOR_EXECUTION', '🔴 READY — SELL CONSOLIDATION IMBALANCE MITIGATION');
                     break;
                 }
@@ -3397,10 +3415,10 @@ class StrategyScanner {
         // WATCHING: Real-Time Active Consolidation Imbalance, Trend Pullback, or Liquidity Breakout Watch Target
         if (!targetZone && !inDeadZone) {
             const bullGapW = (trend4h === 'BULLISH' && btcAllowsLong)
-                ? [...bullGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice >= g.slAnchor)
+                ? [...bullGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= imbMaxAge && currentPrice >= g.slAnchor)
                 : null;
             const bearGapW = (trend4h === 'BEARISH' && btcAllowsShort)
-                ? [...bearGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice <= g.slAnchor)
+                ? [...bearGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= imbMaxAge && currentPrice <= g.slAnchor)
                 : null;
             const pbBullW = (!isImbalanceOnly && trend4h === 'BULLISH' && btcAllowsLong)
                 ? [...pbBullGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice >= g.slAnchor)
