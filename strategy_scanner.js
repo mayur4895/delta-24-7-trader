@@ -3197,10 +3197,14 @@ class StrategyScanner {
             let avPrev = 0;
             for (let k = Math.max(0, idx - 22); k < idx - 2; k++) avPrev += (candles15m[k].volume || 0);
             avPrev /= 20;
-            const momVolOk = avPrev <= 0 || (gp1.volume || 0) >= avPrev;
+            const fvgVolMult = isImbalanceOnly ? 1.10 : 1.0;
+            const fvgBodyMin = isImbalanceOnly ? 0.55 : 0.50;
+            const fvgRangeMult = isImbalanceOnly ? 1.50 : 1.10;
+            const fvgGapMin = isImbalanceOnly ? mLoc * 0.25 : 0;
+            const momVolOk = avPrev <= 0 || (gp1.volume || 0) >= avPrev * fvgVolMult;
 
             let matchedConsol = false;
-            if (momVolOk && p1B >= p1R * 0.50 && p1R >= mLoc * 1.10) {
+            if (momVolOk && p1B >= p1R * fvgBodyMin && p1R >= mLoc * fvgRangeMult) {
                 for (const wLen of consolWindows) {
                     if (idx - wLen - 2 < 0) continue;
                     let bxH = -Infinity, bxL = Infinity;
@@ -3211,11 +3215,11 @@ class StrategyScanner {
                     const br = bxH - bxL;
                     const maxBox = wLen <= 14 ? mLoc * 6.0 : wLen <= 26 ? mLoc * 8.5 : mLoc * 11.5;
                     if (br > 0 && br <= maxBox) {
-                        if (gp1.close > gp1.open && gp1.close > bxH && gb.low > gp2.high) {
+                        if (gp1.close > gp1.open && gp1.close > bxH && gb.low > gp2.high && (gb.low - gp2.high) >= fvgGapMin) {
                             bullGaps.push({ ci: idx, createdAt: gb.time + 15 * 60000, top: gb.low, bot: gp2.high, mid: (gb.low + gp2.high) / 2, slAnchor: Math.min(bxL, gp2.low, gp1.low), mitigated: false });
                             matchedConsol = true;
                             break;
-                        } else if (gp1.close < gp1.open && gp1.close < bxL && gb.high < gp2.low) {
+                        } else if (gp1.close < gp1.open && gp1.close < bxL && gb.high < gp2.low && (gp2.low - gb.high) >= fvgGapMin) {
                             bearGaps.push({ ci: idx, createdAt: gb.time + 15 * 60000, top: gp2.low, bot: gb.high, mid: (gp2.low + gb.high) / 2, slAnchor: Math.max(bxH, gp2.high, gp1.high), mitigated: false });
                             matchedConsol = true;
                             break;
