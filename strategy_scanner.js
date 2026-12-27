@@ -3144,9 +3144,10 @@ class StrategyScanner {
         const isForex = isForexAnalysisSymbol(targetSymbol);
         const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(targetSymbol.toUpperCase()) || null) : null;
 
+        const deadZoneEnabled = loadConfig().risk?.dead_zone_enabled !== false;
         const dIst = new Date(b.time + 19800000);
         const minsIst = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
-        const inDeadZone = minsIst >= 180 && minsIst < 330; // 03:00-05:30 IST fakeout pause
+        const inDeadZone = deadZoneEnabled && minsIst >= 180 && minsIst < 330; // 03:00-05:30 IST fakeout pause
 
         const medRng = this.computeMedianCandleRange(candles15m, closedIdx, 20);
         const vpBig = this.computeVolumeProfile(candles15m, closedIdx - 1, 192, 24);
@@ -5292,7 +5293,8 @@ class StrategyScanner {
                 maxLeverage: Number(liveConf.risk?.max_leverage_cap || 50),
                 multiStepTrailingEnabled: liveConf.risk?.multi_step_trailing !== false,
                 halfRiskShieldEnabled: liveConf.risk?.half_risk_shield === true,
-                dynamicTpExtensionEnabled: liveConf.risk?.dynamic_tp_extension === true
+                dynamicTpExtensionEnabled: liveConf.risk?.dynamic_tp_extension === true,
+                deadZoneEnabled: liveConf.risk?.dead_zone_enabled !== false
             },
             livePrices: livePricesObj,
             forexSpotPrices: forexSpotPricesObj,

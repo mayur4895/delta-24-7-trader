@@ -91,7 +91,8 @@ function loadConfig() {
             capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 2.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
             half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',
-            dynamic_tp_extension: process.env.DYNAMIC_TP_EXTENSION === 'true'
+            dynamic_tp_extension: process.env.DYNAMIC_TP_EXTENSION === 'true',
+            dead_zone_enabled: process.env.DEAD_ZONE_ENABLED !== 'false'
         },
         whatsapp: {
             enabled: true,
@@ -2313,6 +2314,9 @@ function startServer() {
                     if (patch.dynamicTpExtensionEnabled !== undefined) {
                         fileConf.risk.dynamic_tp_extension = Boolean(patch.dynamicTpExtensionEnabled);
                     }
+                    if (patch.deadZoneEnabled !== undefined) {
+                        fileConf.risk.dead_zone_enabled = Boolean(patch.deadZoneEnabled);
+                    }
                     if (patch.activeStrategy !== undefined) {
                         fileConf.risk.active_strategy = normalizeStrategyId(patch.activeStrategy);
                     } else {
@@ -2340,7 +2344,7 @@ function startServer() {
                     if (
                         activeScanner &&
                         typeof activeScanner.onStrategyChanged === 'function' &&
-                        fileConf.risk.active_strategy !== prevStrategy
+                        (fileConf.risk.active_strategy !== prevStrategy || patch.deadZoneEnabled !== undefined)
                     ) {
                         activeScanner.onStrategyChanged(fileConf.risk.active_strategy);
                     }
