@@ -3123,7 +3123,10 @@ class StrategyScanner {
     async analyzeQuantoraLiqImbMultiTimeframe(targetSymbol = this.symbol, strategyOverride = null) {
         const activeStrategyId = normalizeStrategyId(strategyOverride || loadConfig().risk?.active_strategy);
         const isImbalanceOnly = activeStrategyId === 'QUANTORA_IMBALANCE_15M';
-        const candles15m = await this.fetchDeltaCandles(targetSymbol, '15', 7);
+        const [candles15m, candles5m] = await Promise.all([
+            this.fetchDeltaCandles(targetSymbol, '15', 7),
+            isImbalanceOnly ? this.fetchDeltaCandles(targetSymbol, '5', 3) : Promise.resolve([])
+        ]);
         if (!Array.isArray(candles15m) || candles15m.length < 230) {
             return {
                 symbol: targetSymbol,
@@ -3138,20 +3141,26 @@ class StrategyScanner {
         const closedIdx = candles15m.length - 2;
         const b = candles15m[closedIdx];
         const p1 = candles15m[closedIdx - 1];
-        const liveCandle = candles15m[candles15m.length - 1];
+        const has5mSniper = isImbalanceOnly && Array.isArray(candles5m) && candles5m.length >= 40;
+        const closed5Idx = has5mSniper ? candles5m.length - 2 : -1;
+        const b5 = has5mSniper ? candles5m[closed5Idx] : null;
+        const p1_5 = has5mSniper ? candles5m[closed5Idx - 1] : null;
+        const liveCandle = has5mSniper ? candles5m[candles5m.length - 1] : candles15m[candles15m.length - 1];
+        const execCandle = has5mSniper ? b5 : b;
         const wsTickPrice = this.livePrices ? this.livePrices.get(targetSymbol.toUpperCase()) : null;
         const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : liveCandle.close;
         const isForex = isForexAnalysisSymbol(targetSymbol);
         const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(targetSymbol.toUpperCase()) || null) : null;
 
         const deadZoneEnabled = loadConfig().risk?.dead_zone_enabled !== false;
-        const dIst = new Date(b.time + 19800000);
+        const dIst = new Date(execCandle.time + 19800000);
         const minsIst = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
         const inDeadZone = deadZoneEnabled && minsIst >= 180 && minsIst < 330; // 03:00-05:30 IST fakeout pause
 
         const medRng = this.computeMedianCandleRange(candles15m, closedIdx, 20);
+        const medRng5 = has5mSniper ? this.computeMedianCandleRange(candles5m, closed5Idx, 20) : medRng;
         const vpBig = this.computeVolumeProfile(candles15m, closedIdx - 1, 192, 24);
-        const dr = this.computeBarDeltaRatio(b);
+        const dr = this.computeBarDeltaRatio(execCandle);
 
         // Major structural pivots (left=4, right=3) for #1 Trend Pullback BOS & Liquidity Breakout
         const ph = [], pl = [];
@@ -3203,11 +3212,11 @@ class StrategyScanner {
                     const maxBox = wLen <= 14 ? mLoc * 6.0 : wLen <= 26 ? mLoc * 8.5 : mLoc * 11.5;
                     if (br > 0 && br <= maxBox) {
                         if (gp1.close > gp1.open && gp1.close > bxH && gb.low > gp2.high) {
-                            bullGaps.push({ ci: idx, top: gb.low, bot: gp2.high, mid: (gb.low + gp2.high) / 2, slAnchor: Math.min(bxL, gp2.low, gp1.low), mitigated: false });
+                            bullGaps.push({ ci: idx, createdAt: gb.time + 15 * 60000, top: gb.low, bot: gp2.high, mid: (gb.low + gp2.high) / 2, slAnchor: Math.min(bxL, gp2.low, gp1.low), mitigated: false });
                             matchedConsol = true;
                             break;
                         } else if (gp1.close < gp1.open && gp1.close < bxL && gb.high < gp2.low) {
-                            bearGaps.push({ ci: idx, top: gp2.low, bot: gb.high, mid: (gp2.low + gb.high) / 2, slAnchor: Math.max(bxH, gp2.high, gp1.high), mitigated: false });
+                            bearGaps.push({ ci: idx, createdAt: gb.time + 15 * 60000, top: gp2.low, bot: gb.high, mid: (gp2.low + gb.high) / 2, slAnchor: Math.max(bxH, gp2.high, gp1.high), mitigated: false });
                             matchedConsol = true;
                             break;
                         }
@@ -3227,8 +3236,9 @@ class StrategyScanner {
                     }
                 }
             }
-            // Mark prior gaps mitigated/invalidated strictly before closedIdx
+            // Mark prior gaps mitigated/invalidated strictly before closedIdx (15M path, or pre-5M window guard)
             if (idx < closedIdx) {
+                if (!has5mSniper || (gb.time + 15 * 60000) <= candles5m[0].time) {
                 for (const g of bullGaps) {
                     const touchPrice = isImbalanceOnly ? g.mid : g.top;
                     const touchConfirm = isImbalanceOnly
@@ -3247,6 +3257,7 @@ class StrategyScanner {
                         g.mitigated = true;
                     }
                 }
+                }
                 for (const g of pbBullGaps) {
                     if (!g.mitigated && idx > g.ci && (gb.close < g.slAnchor || (gb.low <= g.top && gb.close >= g.bot && gb.close > gp1.close && gb.close > gp1.open))) {
                         g.mitigated = true;
@@ -3256,6 +3267,24 @@ class StrategyScanner {
                     if (!g.mitigated && idx > g.ci && (gb.close > g.slAnchor || (gb.high >= g.bot && gb.close <= g.top && gb.close < gp1.close && gb.close < gp1.open))) {
                         g.mitigated = true;
                     }
+                }
+            }
+        }
+
+        // Hybrid 5M sniper path: track 50% FVG mitigation & structural invalidation chronologically on closed 5M bars
+        if (has5mSniper) {
+            for (let m = 1; m < closed5Idx; m++) {
+                const c5 = candles5m[m];
+                const prev5 = candles5m[m - 1];
+                for (const g of bullGaps) {
+                    if (g.mitigated || c5.time < g.createdAt) continue;
+                    const touchConfirm = c5.low <= g.mid && c5.close > prev5.close && c5.close > c5.open;
+                    if (c5.close < g.slAnchor || touchConfirm) g.mitigated = true;
+                }
+                for (const g of bearGaps) {
+                    if (g.mitigated || c5.time < g.createdAt) continue;
+                    const touchConfirm = c5.high >= g.mid && c5.close < prev5.close && c5.close < c5.open;
+                    if (c5.close > g.slAnchor || touchConfirm) g.mitigated = true;
                 }
             }
         }
@@ -3279,14 +3308,27 @@ class StrategyScanner {
         const bBody = Math.abs(b.close - b.open) / bR;
         const lw = (Math.min(b.open, b.close) - b.low) / bR;
         const uw = (b.high - Math.max(b.open, b.close)) / bR;
+        const dr15 = this.computeBarDeltaRatio(b);
         const volOk = avgVol <= 0 || (b.volume || 0) >= avgVol;
-        const bullConfirm = !inDeadZone && volOk && b.close > b.open && (bBody >= 0.36 || lw >= 0.35) && dr >= 0.25 && uw <= 0.26;
-        const bearConfirm = !inDeadZone && volOk && b.close < b.open && (bBody >= 0.36 || uw >= 0.35) && dr <= -0.25 && lw <= 0.26;
+        const bullConfirm = !inDeadZone && volOk && b.close > b.open && (bBody >= 0.36 || lw >= 0.35) && dr15 >= 0.25 && uw <= 0.26;
+        const bearConfirm = !inDeadZone && volOk && b.close < b.open && (bBody >= 0.36 || uw >= 0.35) && dr15 <= -0.25 && lw <= 0.26;
 
-        const imbVolOk = avgVol <= 0 || (b.volume || 0) >= avgVol * (isImbalanceOnly ? 0.50 : 1.0);
+        let avgVolImb = avgVol;
+        if (has5mSniper) {
+            avgVolImb = 0;
+            for (let k = Math.max(0, closed5Idx - 20); k < closed5Idx; k++) avgVolImb += (candles5m[k].volume || 0);
+            avgVolImb /= 20;
+        }
+        const imbBar = has5mSniper ? b5 : b;
+        const imbPrev = has5mSniper ? p1_5 : p1;
+        const imbR = Math.max(1e-9, imbBar.high - imbBar.low);
+        const imbBody = Math.abs(imbBar.close - imbBar.open) / imbR;
+        const imbLw = (Math.min(imbBar.open, imbBar.close) - imbBar.low) / imbR;
+        const imbUw = (imbBar.high - Math.max(imbBar.open, imbBar.close)) / imbR;
+        const imbVolOk = avgVolImb <= 0 || (imbBar.volume || 0) >= avgVolImb * (isImbalanceOnly ? 0.50 : 1.0);
         const imbMaxOppWick = isImbalanceOnly ? 0.35 : 0.26;
-        const imbBullConfirm = !inDeadZone && imbVolOk && b.close > b.open && (bBody >= 0.36 || lw >= 0.35) && dr >= 0.25 && uw <= imbMaxOppWick;
-        const imbBearConfirm = !inDeadZone && imbVolOk && b.close < b.open && (bBody >= 0.36 || uw >= 0.35) && dr <= -0.25 && lw <= imbMaxOppWick;
+        const imbBullConfirm = !inDeadZone && imbVolOk && imbBar.close > imbBar.open && (imbBody >= 0.36 || imbLw >= 0.35) && dr >= 0.25 && imbUw <= imbMaxOppWick;
+        const imbBearConfirm = !inDeadZone && imbVolOk && imbBar.close < imbBar.open && (imbBody >= 0.36 || imbUw >= 0.35) && dr <= -0.25 && imbLw <= imbMaxOppWick;
 
         const pocBullOk = !vpBig || b.close >= vpBig.poc;
         const pocBearOk = !vpBig || b.close <= vpBig.poc;
@@ -3304,16 +3346,20 @@ class StrategyScanner {
                 ? '⏳ 4H CHOP FILTER: WAITING FOR HH/HL OR LH/LL TREND'
                 : (!btcAllowsLong && trend4h === 'BULLISH') || (!btcAllowsShort && trend4h === 'BEARISH')
                     ? `🛡️ BTC CORRELATION GUARD (BTC 4H ${btc4hTrend})`
-                    : isImbalanceOnly
-                        ? '📐 SCANNING CONSOL IMBALANCE GAP (DEFAULT)'
-                        : '📐 SCANNING CONSOL IMBALANCE, PULLBACK & LIQ BREAKOUT';
+                    : has5mSniper
+                        ? '📐 SCANNING 15M FVG -> 5M 50% SNIPER (DEFAULT)'
+                        : isImbalanceOnly
+                            ? '📐 SCANNING CONSOL IMBALANCE GAP (DEFAULT)'
+                            : '📐 SCANNING CONSOL IMBALANCE, PULLBACK & LIQ BREAKOUT';
         let targetZone = null;
 
         const makeTrade = (patType, side, slLvl, status, label, overrideEntry = null) => {
-            const fill = overrideEntry !== null ? overrideEntry : b.close;
-            const rawSl = side === 'BUY' ? slLvl - medRng * 0.55 : slLvl + medRng * 0.55;
+            const fill = overrideEntry !== null ? overrideEntry : execCandle.close;
+            const slBuf = has5mSniper ? medRng5 * 0.8 : medRng * 0.55;
+            const rawSl = side === 'BUY' ? slLvl - slBuf : slLvl + slBuf;
             const dist = side === 'BUY' ? fill - rawSl : rawSl - fill;
-            const rd = Math.min(fill * 0.022, Math.max(fill * 0.015, dist));
+            const slFloorPct = has5mSniper ? 0.005 : 0.015;
+            const rd = Math.min(fill * 0.022, Math.max(fill * slFloorPct, dist));
             const sl = parseFloat((side === 'BUY' ? fill - rd : fill + rd).toFixed(4));
             const tp = parseFloat((side === 'BUY' ? fill + rd * 2.0 : fill - rd * 2.0).toFixed(4));
             const actualRisk = Math.abs(fill - sl);
@@ -3345,22 +3391,40 @@ class StrategyScanner {
         if (trend4h === 'BULLISH' && btcAllowsLong && imbBullConfirm && imbPocBullOk) {
             for (let gi = bullGaps.length - 1; gi >= 0; gi--) {
                 const g = bullGaps[gi];
-                if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > imbMaxAge) continue;
-                const tapLow = isImbalanceOnly ? Math.min(b.low, p1.low) : b.low;
-                if (tapLow <= g.top && b.close >= g.bot && b.close > p1.close) {
-                    makeTrade('CONSOL_IMB_MITIGATION', 'BUY', Math.min(b.low, g.bot, g.slAnchor), 'READY_FOR_EXECUTION', '🟢 READY — BUY CONSOLIDATION IMBALANCE MITIGATION');
-                    break;
+                if (g.mitigated) continue;
+                if (has5mSniper) {
+                    if (imbBar.time < g.createdAt || (imbBar.time - g.createdAt) > 18 * 3600000) continue;
+                    if (Math.min(imbBar.low, imbPrev.low) <= g.mid && imbBar.close >= g.bot && imbBar.close > imbPrev.close) {
+                        makeTrade('CONSOL_IMB_MITIGATION', 'BUY', Math.min(imbBar.low, imbPrev.low, g.bot, g.slAnchor), 'READY_FOR_EXECUTION', '🟢 READY — BUY 15M FVG / 5M 50% SNIPER');
+                        break;
+                    }
+                } else {
+                    if (closedIdx - g.ci < 1 || closedIdx - g.ci > imbMaxAge) continue;
+                    const tapLow = isImbalanceOnly ? Math.min(b.low, p1.low) : b.low;
+                    if (tapLow <= g.top && b.close >= g.bot && b.close > p1.close) {
+                        makeTrade('CONSOL_IMB_MITIGATION', 'BUY', Math.min(b.low, g.bot, g.slAnchor), 'READY_FOR_EXECUTION', '🟢 READY — BUY CONSOLIDATION IMBALANCE MITIGATION');
+                        break;
+                    }
                 }
             }
         }
         if (!targetZone && trend4h === 'BEARISH' && btcAllowsShort && imbBearConfirm && imbPocBearOk) {
             for (let gi = bearGaps.length - 1; gi >= 0; gi--) {
                 const g = bearGaps[gi];
-                if (g.mitigated || closedIdx - g.ci < 1 || closedIdx - g.ci > imbMaxAge) continue;
-                const tapHigh = isImbalanceOnly ? Math.max(b.high, p1.high) : b.high;
-                if (tapHigh >= g.bot && b.close <= g.top && b.close < p1.close) {
-                    makeTrade('CONSOL_IMB_MITIGATION', 'SELL', Math.max(b.high, g.top, g.slAnchor), 'READY_FOR_EXECUTION', '🔴 READY — SELL CONSOLIDATION IMBALANCE MITIGATION');
-                    break;
+                if (g.mitigated) continue;
+                if (has5mSniper) {
+                    if (imbBar.time < g.createdAt || (imbBar.time - g.createdAt) > 18 * 3600000) continue;
+                    if (Math.max(imbBar.high, imbPrev.high) >= g.mid && imbBar.close <= g.top && imbBar.close < imbPrev.close) {
+                        makeTrade('CONSOL_IMB_MITIGATION', 'SELL', Math.max(imbBar.high, imbPrev.high, g.top, g.slAnchor), 'READY_FOR_EXECUTION', '🔴 READY — SELL 15M FVG / 5M 50% SNIPER');
+                        break;
+                    }
+                } else {
+                    if (closedIdx - g.ci < 1 || closedIdx - g.ci > imbMaxAge) continue;
+                    const tapHigh = isImbalanceOnly ? Math.max(b.high, p1.high) : b.high;
+                    if (tapHigh >= g.bot && b.close <= g.top && b.close < p1.close) {
+                        makeTrade('CONSOL_IMB_MITIGATION', 'SELL', Math.max(b.high, g.top, g.slAnchor), 'READY_FOR_EXECUTION', '🔴 READY — SELL CONSOLIDATION IMBALANCE MITIGATION');
+                        break;
+                    }
                 }
             }
         }
@@ -3416,10 +3480,10 @@ class StrategyScanner {
         // WATCHING: Real-Time Active Consolidation Imbalance, Trend Pullback, or Liquidity Breakout Watch Target
         if (!targetZone && !inDeadZone) {
             const bullGapW = (trend4h === 'BULLISH' && btcAllowsLong)
-                ? [...bullGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= imbMaxAge && currentPrice >= g.slAnchor)
+                ? [...bullGaps].reverse().find(g => !g.mitigated && (has5mSniper ? (imbBar.time >= g.createdAt && (imbBar.time - g.createdAt) <= 18 * 3600000) : (closedIdx - g.ci <= imbMaxAge)) && currentPrice >= g.slAnchor)
                 : null;
             const bearGapW = (trend4h === 'BEARISH' && btcAllowsShort)
-                ? [...bearGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= imbMaxAge && currentPrice <= g.slAnchor)
+                ? [...bearGaps].reverse().find(g => !g.mitigated && (has5mSniper ? (imbBar.time >= g.createdAt && (imbBar.time - g.createdAt) <= 18 * 3600000) : (closedIdx - g.ci <= imbMaxAge)) && currentPrice <= g.slAnchor)
                 : null;
             const pbBullW = (!isImbalanceOnly && trend4h === 'BULLISH' && btcAllowsLong)
                 ? [...pbBullGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice >= g.slAnchor)
@@ -3428,10 +3492,10 @@ class StrategyScanner {
                 ? [...pbBearGaps].reverse().find(g => !g.mitigated && closedIdx - g.ci <= 48 && currentPrice <= g.slAnchor)
                 : null;
 
-            if (bullGapW && (!bearGapW || Math.abs(bullGapW.top - currentPrice) <= Math.abs(bearGapW.bot - currentPrice))) {
-                makeTrade('CONSOL_IMB_WATCH', 'BUY', Math.min(bullGapW.bot, bullGapW.slAnchor), 'WATCHING_QUANTORA_SETUP', '👀 WATCHING CONSOL IMBALANCE MITIGATION', bullGapW.top);
+            if (bullGapW && (!bearGapW || Math.abs((has5mSniper ? bullGapW.mid : bullGapW.top) - currentPrice) <= Math.abs((has5mSniper ? bearGapW.mid : bearGapW.bot) - currentPrice))) {
+                makeTrade('CONSOL_IMB_WATCH', 'BUY', Math.min(bullGapW.bot, bullGapW.slAnchor), 'WATCHING_QUANTORA_SETUP', has5mSniper ? '👀 WATCHING 15M FVG (50% 5M SNIPER)' : '👀 WATCHING CONSOL IMBALANCE MITIGATION', has5mSniper ? bullGapW.mid : bullGapW.top);
             } else if (bearGapW) {
-                makeTrade('CONSOL_IMB_WATCH', 'SELL', Math.max(bearGapW.top, bearGapW.slAnchor), 'WATCHING_QUANTORA_SETUP', '👀 WATCHING CONSOL IMBALANCE MITIGATION', bearGapW.bot);
+                makeTrade('CONSOL_IMB_WATCH', 'SELL', Math.max(bearGapW.top, bearGapW.slAnchor), 'WATCHING_QUANTORA_SETUP', has5mSniper ? '👀 WATCHING 15M FVG (50% 5M SNIPER)' : '👀 WATCHING CONSOL IMBALANCE MITIGATION', has5mSniper ? bearGapW.mid : bearGapW.bot);
             } else if (pbBullW) {
                 makeTrade('TREND_PULLBACK_WATCH', 'BUY', pbBullW.slAnchor, 'WATCHING_QUANTORA_SETUP', '👀 WATCHING #1 TREND PULLBACK BOS ZONE', pbBullW.top);
             } else if (pbBearW) {
@@ -3448,11 +3512,12 @@ class StrategyScanner {
         const pocTxt = vpBig ? `$${vpBig.poc.toFixed(2)}` : 'N/A';
         const deltaStr = `${dr >= 0 ? '+' : ''}${(dr * 100).toFixed(0)}%`;
         const corrCtx = isMetal ? 'Gold/Silver Independent' : isBtc ? 'BTC Primary' : `BTC:${btc4hTrend}`;
+        const modeTag = has5mSniper ? '15M FVG + 5M 50% Sniper' : '15M Consol Imbalance';
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
             : targetZone && setupStatus === 'READY_FOR_EXECUTION'
-                ? `Quantora [${targetZone.internalStrategyName || this.formatInternalStrategyName(targetZone.type)}] (${targetZone.side}): 4H ${trend4h} | ${corrCtx} | Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
-                : `Quantora (${trend4h} | ${corrCtx}): ${bullGaps.filter(g => !g.mitigated).length} Bull & ${bearGaps.filter(g => !g.mitigated).length} Bear Gaps | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
+                ? `Quantora [${has5mSniper ? '15M FVG • 5M 50% Sniper' : (targetZone.internalStrategyName || this.formatInternalStrategyName(targetZone.type))}] (${targetZone.side}): 4H ${trend4h} | ${corrCtx} | Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
+                : `Quantora [${modeTag}] (${trend4h} | ${corrCtx}): ${bullGaps.filter(g => !g.mitigated).length} Bull & ${bearGaps.filter(g => !g.mitigated).length} Bear Gaps | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
 
         const payload15M = {
             symbol: targetSymbol,
@@ -3460,17 +3525,17 @@ class StrategyScanner {
             isAlertOnly: isForex,
             feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
             spotReferencePrice: spotRef,
-            timeframe: '15M',
-            resolution: '15',
+            timeframe: has5mSniper ? '15M+5M' : '15M',
+            resolution: has5mSniper ? '5' : '15',
             livePrice: currentPrice,
             liveCandleOpen: liveCandle.open,
-            candleClose: b.close,
-            candleTime: new Date(b.time).toISOString(),
+            candleClose: execCandle.close,
+            candleTime: new Date(execCandle.time).toISOString(),
             trend: trend4h,
             trendConfluence: trend4h === 'BULLISH' ? 'BUY_ONLY' : trend4h === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT',
             ema4h: vpBig ? parseFloat(vpBig.poc.toFixed(4)) : parseFloat(b.close.toFixed(4)),
             ema200: vpBig ? parseFloat(vpBig.poc.toFixed(4)) : parseFloat(b.close.toFixed(4)),
-            atr14: parseFloat(medRng.toFixed(4)),
+            atr14: parseFloat((has5mSniper ? medRng5 : medRng).toFixed(4)),
             barDeltaRatio: parseFloat(dr.toFixed(3)),
             setupBuilt: setupStatus === 'READY_FOR_EXECUTION',
             setupStatus,
