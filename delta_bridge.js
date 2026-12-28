@@ -1671,6 +1671,10 @@ function startServer() {
         // Cloud Health & Uptime Keep-Alive endpoint (Always Public for UptimeRobot)
         if (req.method === 'GET' && (cleanPath === '/health' || cleanPath === '/ping')) {
             const limit = checkDailyLimit();
+            const scannerTradesToday = activeScanner && typeof activeScanner.getTodayExecutedTradeCount === 'function'
+                ? activeScanner.getTodayExecutedTradeCount()
+                : limit.tradesDone;
+            const scannerDailyLimit = activeScanner?.maxDailyTradesIst || 3;
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({
                 status: 'HEALTHY',
@@ -1679,8 +1683,8 @@ function startServer() {
                 ws_connected: activeScanner ? activeScanner.wsConnected : false,
                 ws_last_tick_at: activeScanner ? activeScanner.wsLastTickAt : null,
                 execution_mode: 'REALTIME_WS_60S_CANDLES',
-                trades_today: limit.tradesDone,
-                max_trades: 'unlimited',
+                trades_today: scannerTradesToday,
+                max_trades: scannerDailyLimit,
                 environment: config.delta.environment,
                 timestamp: new Date().toISOString()
             }, null, 2));

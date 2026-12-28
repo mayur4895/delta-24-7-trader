@@ -103,6 +103,8 @@ class StrategyScanner {
         this.forexSpotPrices = new Map(); // symbol -> OANDA/Swissquote institutional spot quote reference
         this.executionAuditLogs = []; // in-memory history of EXECUTED + REJECTED/BLOCKED auto-trade attempts
         this.shadowSignals = []; // Unexecuted / Margin-Blocked signals tracked on Chart & checked for TP/SL Win-Rate
+        this.maxDailyTradesIst = 3; // Option E Portfolio Cap: max 3 executed trades per IST day
+        this.dailyExecutedSlots = new Map(); // istDay ('YYYY-MM-DD') -> Set('SYM_SIDE_5mBucket')
         this.statsStartIso = '2026-12-26T00:00:00+05:30';
         this.statsStartMs = new Date(this.statsStartIso).getTime();
         this.lastBalanceCheck = {
@@ -3048,30 +3050,34 @@ class StrategyScanner {
     }
 
     /**
-     * Quantora 4H Short-Term Trend Classifier (Zero lookahead: closed 4H 9-bar/36H Mid + recent 4v5 bar swings)
+     * Quantora Multi-TF Short-Term Trend Classifier (Zero lookahead: closed 9-bar Window Mid + recent 4v5 bar swings)
      */
-    computeQuantora4HTrend(candles15m, closedIdx) {
-        const h4 = this.buildHigherTfSeries(candles15m, closedIdx, 4 * 3600000);
-        const hi = h4.endMap[closedIdx];
+    computeQuantoraTfTrend(candles15m, closedIdx, tfHours = 4) {
+        const hTf = this.buildHigherTfSeries(candles15m, closedIdx, tfHours * 3600000);
+        const hi = hTf.endMap[closedIdx];
         if (hi < 20) return 'NEUTRAL';
         let hHi = -Infinity, hLo = Infinity;
         for (let k = hi - 8; k <= hi; k++) {
-            if (h4.bars[k].high > hHi) hHi = h4.bars[k].high;
-            if (h4.bars[k].low < hLo) hLo = h4.bars[k].low;
+            if (hTf.bars[k].high > hHi) hHi = hTf.bars[k].high;
+            if (hTf.bars[k].low < hLo) hLo = hTf.bars[k].low;
         }
         let prevHi = -Infinity, prevLo = Infinity, recHi = -Infinity, recLo = Infinity;
         for (let k = hi - 9; k <= hi - 5; k++) {
-            if (h4.bars[k].high > prevHi) prevHi = h4.bars[k].high;
-            if (h4.bars[k].low < prevLo) prevLo = h4.bars[k].low;
+            if (hTf.bars[k].high > prevHi) prevHi = hTf.bars[k].high;
+            if (hTf.bars[k].low < prevLo) prevLo = hTf.bars[k].low;
         }
         for (let k = hi - 4; k <= hi; k++) {
-            if (h4.bars[k].high > recHi) recHi = h4.bars[k].high;
-            if (h4.bars[k].low < recLo) recLo = h4.bars[k].low;
+            if (hTf.bars[k].high > recHi) recHi = hTf.bars[k].high;
+            if (hTf.bars[k].low < recLo) recLo = hTf.bars[k].low;
         }
-        const cl = h4.bars[hi].close;
+        const cl = hTf.bars[hi].close;
         const bull = cl > (hHi + hLo) / 2 && (recHi >= prevHi || recLo > prevLo);
         const bear = cl < (hHi + hLo) / 2 && (recLo <= prevLo || recHi < prevHi);
         return bull ? 'BULLISH' : bear ? 'BEARISH' : 'NEUTRAL';
+    }
+
+    computeQuantora4HTrend(candles15m, closedIdx) {
+        return this.computeQuantoraTfTrend(candles15m, closedIdx, 4);
     }
 
     /**
@@ -3109,16 +3115,52 @@ class StrategyScanner {
     }
 
     /**
-     * Single Master Strategy: QUANTORA_ICT_SHARK_15M
-     * 100% Liquidity Sweep First Engine combining ICT Sweep -> MSS + FVG Retest & Strict Shark Rejection Sweeps:
-     * - 4H Short-36H Trend Filter (NEUTRAL blocked) + BTC Correlation Guard + Active Position Guard
-     * - Optional Dead-Zone Pause (03:00-05:30 IST, default OFF / 24-7 active)
-     * - Leg A (SHARK_SWEEP): Confirmed (4,2) 15M Pool Sweep >=0.15x ATR + Snap-Back Reclaim (>=45% wick, >=1.1x vol, EMA20/50 + 4H)
-     * - Leg B (ICT_MSS_FVG): Sweep -> MSS/CHoCH Displacement (>=1.1x ATR) + 15M FVG -> Retest + Reversal Close
-     * - 3Y Verified (2024-2026, Dead-Zone OFF): 886 trades, 41.4% Raw WR (55.4% Win+BE), +117.7R Net (+241.7R w/ BE), 90D 46.3% WR (+23.1R, 1.47 PF, 4/4 assets +)
+     * Single Master Strategy: QUANTORA_ICT_SHARK_15M (Option E: Crypto Reclaim + 1H Fallback + PAXG Strict)
+     * 100% Liquidity Sweep First Engine combining ICT Sweep -> MSS + FVG Retest & Shark Rejection/Reclaim Sweeps:
+     * - Crypto (BTC/ETH/XRP): 4H Short-36H Trend with 1H Short-9H Fallback + Reclaim Shark (1-bar or 2-bar reclaim, >=38% wick or directional reclaim, >=0.85x vol) + ICT FVG (disp >=1.0x ATR)
+     * - Gold/Silver (PAXG/XAU/XAG): Strict 4H Trend Only + Strict Single-Bar Wick Rejection (>=45% wick, >=1.1x vol, >=0.15x ATR sweep) + ICT FVG (disp >=1.1x ATR)
+     * - Hard Portfolio Cap: Max 3 Executed Trades / Day (IST) + BTC Correlation Guard + Active Position Guard + Optional Dead-Zone Pause (default OFF)
      */
     async analyzeQuantoraLiqImbMultiTimeframe(targetSymbol = this.symbol, _strategyOverride = null) {
         const activeStrategyId = normalizeStrategyId(loadConfig().risk?.active_strategy);
+        const normSym = String(targetSymbol || '').toUpperCase();
+        const isBtc = normSym.startsWith('BTC');
+        const isMetal = isGoldOrSilverAsset(normSym);
+        const useBtcGuard = !isBtc && !isMetal;
+        const optE = isMetal
+            ? {
+                  minSwingAge: 6,
+                  sweepAtr: 0.15,
+                  minWickIfGreen: 0.45,
+                  minWickIfRed: 0.45,
+                  allowBodyReclaim: false,
+                  maxBodyAtr: 1.5,
+                  sharkVol: 1.1,
+                  allow2Bar: false,
+                  ictDisp: 1.1,
+                  fvgMinAtr: 0.15,
+                  minDr: 0.25,
+                  fallback1h: false,
+                  strictEma: true,
+                  minSlFloor: 0.0045
+              }
+            : {
+                  minSwingAge: 4,
+                  sweepAtr: 0.05,
+                  minWickIfGreen: 0.38,
+                  minWickIfRed: 0.42,
+                  allowBodyReclaim: true,
+                  maxBodyAtr: 1.6,
+                  sharkVol: 0.85,
+                  allow2Bar: true,
+                  ictDisp: 1.0,
+                  fvgMinAtr: 0.12,
+                  minDr: 0.20,
+                  fallback1h: true,
+                  strictEma: false,
+                  minSlFloor: 0.0075
+              };
+
         const candles15m = await this.fetchDeltaCandles(targetSymbol, '15', 7);
         if (!Array.isArray(candles15m) || candles15m.length < 230) {
             return {
@@ -3181,11 +3223,11 @@ class StrategyScanner {
         for (let idx = 4; idx <= closedIdx; idx++) {
             while (shPtr < highs.length && highs[shPtr].confirmedAt <= idx) {
                 activeHighs.push({ ...highs[shPtr++] });
-                if (activeHighs.length > 20) activeHighs.shift();
+                if (activeHighs.length > 24) activeHighs.shift();
             }
             while (slPtr < lows.length && lows[slPtr].confirmedAt <= idx) {
                 activeLows.push({ ...lows[slPtr++] });
-                if (activeLows.length > 20) activeLows.shift();
+                if (activeLows.length > 24) activeLows.shift();
             }
             if (idx < walkStart) continue;
 
@@ -3203,13 +3245,17 @@ class StrategyScanner {
             let sBull = null;
             let sBear = null;
 
-            // Sell-Side Liquidity Sweep (low sweeps >=0.15x ATR below confirmed swing low)
+            // Sell-Side Liquidity Sweep
             for (let k = activeLows.length - 1; k >= 0; k--) {
                 const sw = activeLows[k];
-                if (idx - sw.idx > 96 || idx - sw.idx < 6) continue;
-                if (!sw.swept && bar.low < sw.price - atr * 0.15) {
+                if (idx - sw.idx > 96 || idx - sw.idx < optE.minSwingAge) continue;
+                if (!sw.swept && bar.low < sw.price - atr * optE.sweepAtr) {
                     sw.swept = true;
-                    if (bar.close > sw.price && lw >= 0.45 && bar.close >= bar.open && body <= atr * 1.5 && (av <= 0 || (bar.volume || 0) >= av * 1.1)) {
+                    const bullWickOrBody = bar.close > bar.open
+                        ? (lw >= optE.minWickIfGreen || optE.allowBodyReclaim)
+                        : (!optE.strictEma ? lw >= optE.minWickIfRed : false);
+                    const metalGreenStrict = optE.strictEma ? (bar.close >= bar.open && lw >= optE.minWickIfGreen) : true;
+                    if (bar.close > sw.price && bullWickOrBody && metalGreenStrict && body <= atr * optE.maxBodyAtr && (av <= 0 || (bar.volume || 0) >= av * optE.sharkVol)) {
                         sBull = { sweepLow: bar.low, sweptLvl: sw.price };
                     }
                     const pSH = activeHighs.filter(h => h.idx < idx && h.idx >= sw.idx - 20).slice(-1)[0] || activeHighs[activeHighs.length - 1];
@@ -3217,18 +3263,25 @@ class StrategyScanner {
                     break;
                 }
             }
+            if (optE.allow2Bar && !sBull && rBull && idx - rBull.sweepBar === 1 && bar.close > rBull.sweptLvl && bar.close > bar.open && bar.close > prev.close && (av <= 0 || (bar.volume || 0) >= av * optE.sharkVol)) {
+                sBull = { sweepLow: Math.min(rBull.sweepLow, bar.low), sweptLvl: rBull.sweptLvl };
+            }
             if (rBull) {
                 if (idx - rBull.sweepBar > 12) rBull = null;
                 else if (bar.low < rBull.sweepLow) rBull.sweepLow = bar.low;
             }
 
-            // Buy-Side Liquidity Sweep (high sweeps >=0.15x ATR above confirmed swing high)
+            // Buy-Side Liquidity Sweep
             for (let k = activeHighs.length - 1; k >= 0; k--) {
                 const sw = activeHighs[k];
-                if (idx - sw.idx > 96 || idx - sw.idx < 6) continue;
-                if (!sw.swept && bar.high > sw.price + atr * 0.15) {
+                if (idx - sw.idx > 96 || idx - sw.idx < optE.minSwingAge) continue;
+                if (!sw.swept && bar.high > sw.price + atr * optE.sweepAtr) {
                     sw.swept = true;
-                    if (bar.close < sw.price && uw >= 0.45 && bar.close <= bar.open && body <= atr * 1.5 && (av <= 0 || (bar.volume || 0) >= av * 1.1)) {
+                    const bearWickOrBody = bar.close < bar.open
+                        ? (uw >= optE.minWickIfGreen || optE.allowBodyReclaim)
+                        : (!optE.strictEma ? uw >= optE.minWickIfRed : false);
+                    const metalRedStrict = optE.strictEma ? (bar.close <= bar.open && uw >= optE.minWickIfGreen) : true;
+                    if (bar.close < sw.price && bearWickOrBody && metalRedStrict && body <= atr * optE.maxBodyAtr && (av <= 0 || (bar.volume || 0) >= av * optE.sharkVol)) {
                         sBear = { sweepHigh: bar.high, sweptLvl: sw.price };
                     }
                     const pSL = activeLows.filter(l => l.idx < idx && l.idx >= sw.idx - 20).slice(-1)[0] || activeLows[activeLows.length - 1];
@@ -3236,19 +3289,22 @@ class StrategyScanner {
                     break;
                 }
             }
+            if (optE.allow2Bar && !sBear && rBear && idx - rBear.sweepBar === 1 && bar.close < rBear.sweptLvl && bar.close < bar.open && bar.close < prev.close && (av <= 0 || (bar.volume || 0) >= av * optE.sharkVol)) {
+                sBear = { sweepHigh: Math.max(rBear.sweepHigh, bar.high), sweptLvl: rBear.sweptLvl };
+            }
             if (rBear) {
                 if (idx - rBear.sweepBar > 12) rBear = null;
                 else if (bar.high > rBear.sweepHigh) rBear.sweepHigh = bar.high;
             }
 
-            // ICT Step B: Sweep -> MSS/CHoCH Displacement (>=1.1x ATR) + 15M FVG
+            // ICT Step B: Sweep -> MSS/CHoCH Displacement + 15M FVG
             if (rBull && bar.close > rBull.chochLevel && bar.close > bar.open) {
                 let fvg = null;
                 let hasDisp = false;
                 for (let m = Math.max(2, rBull.sweepBar); m <= idx; m++) {
                     const cm = candles15m[m];
-                    if (cm.close > cm.open && (cm.close - cm.open) >= (atrs[m] || atr) * 1.1) hasDisp = true;
-                    if (cm.low > candles15m[m - 2].high && (cm.low - candles15m[m - 2].high) >= atr * 0.15) {
+                    if (cm.close > cm.open && (cm.close - cm.open) >= (atrs[m] || atr) * optE.ictDisp) hasDisp = true;
+                    if (cm.low > candles15m[m - 2].high && (cm.low - candles15m[m - 2].high) >= atr * optE.fvgMinAtr) {
                         fvg = { top: cm.low, bot: candles15m[m - 2].high, mid: (cm.low + candles15m[m - 2].high) / 2 };
                     }
                 }
@@ -3262,8 +3318,8 @@ class StrategyScanner {
                 let hasDisp = false;
                 for (let m = Math.max(2, rBear.sweepBar); m <= idx; m++) {
                     const cm = candles15m[m];
-                    if (cm.open > cm.close && (cm.open - cm.close) >= (atrs[m] || atr) * 1.1) hasDisp = true;
-                    if (cm.high < candles15m[m - 2].low && (candles15m[m - 2].low - cm.high) >= atr * 0.15) {
+                    if (cm.open > cm.close && (cm.open - cm.close) >= (atrs[m] || atr) * optE.ictDisp) hasDisp = true;
+                    if (cm.high < candles15m[m - 2].low && (candles15m[m - 2].low - cm.high) >= atr * optE.fvgMinAtr) {
                         fvg = { top: candles15m[m - 2].low, bot: cm.high, mid: (candles15m[m - 2].low + cm.high) / 2 };
                     }
                 }
@@ -3291,12 +3347,10 @@ class StrategyScanner {
             }
         }
 
-        const normSym = String(targetSymbol || '').toUpperCase();
-        const isBtc = normSym.startsWith('BTC');
-        const isMetal = isGoldOrSilverAsset(normSym);
-        const useBtcGuard = !isBtc && !isMetal;
-        const minSlFloor = isMetal ? 0.0045 : 0.0075;
-        const trend4h = this.computeQuantora4HTrend(candles15m, closedIdx);
+        const trend4h = this.computeQuantoraTfTrend(candles15m, closedIdx, 4);
+        const trend1h = this.computeQuantoraTfTrend(candles15m, closedIdx, 1);
+        const effectiveBias = trend4h !== 'NEUTRAL' ? trend4h : (optE.fallback1h ? trend1h : 'NEUTRAL');
+        const biasSourceLabel = trend4h !== 'NEUTRAL' ? `4H ${trend4h}` : (optE.fallback1h && trend1h !== 'NEUTRAL' ? `1H ${trend1h}` : 'NEUTRAL');
         const btc4hTrend = useBtcGuard ? await this.getBtc4hTrend() : null;
         const btcAllowsLong = !useBtcGuard || btc4hTrend !== 'BEARISH';
         const btcAllowsShort = !useBtcGuard || btc4hTrend !== 'BULLISH';
@@ -3305,30 +3359,42 @@ class StrategyScanner {
         for (let k = Math.max(0, closedIdx - 20); k < closedIdx; k++) avgVol += (candles15m[k].volume || 0);
         avgVol /= 20;
 
-        const ictBullOk = !inDeadZone && b.close > b.open && dr >= 0.25 && (avgVol <= 0 || (b.volume || 0) >= avgVol * 0.50);
-        const ictBearOk = !inDeadZone && b.close < b.open && dr <= -0.25 && (avgVol <= 0 || (b.volume || 0) >= avgVol * 0.50);
-        const emaBull = ema20[closedIdx] > ema50[closedIdx] && b.close > ema50[closedIdx];
-        const emaBear = ema20[closedIdx] < ema50[closedIdx] && b.close < ema50[closedIdx];
+        const ictBullOk = !inDeadZone && b.close > b.open && dr >= optE.minDr && (avgVol <= 0 || (b.volume || 0) >= avgVol * 0.50);
+        const ictBearOk = !inDeadZone && b.close < b.open && dr <= -optE.minDr && (avgVol <= 0 || (b.volume || 0) >= avgVol * 0.50);
+        const emaBull = optE.strictEma
+            ? (ema20[closedIdx] > ema50[closedIdx] && b.close > ema50[closedIdx])
+            : (b.close > ema50[closedIdx] && ema20[closedIdx] >= ema50[closedIdx] * 0.995);
+        const emaBear = optE.strictEma
+            ? (ema20[closedIdx] < ema50[closedIdx] && b.close < ema50[closedIdx])
+            : (b.close < ema50[closedIdx] && ema20[closedIdx] <= ema50[closedIdx] * 1.005);
+
+        const istDayNow = this.getIstDayKey(Date.now());
+        const dailyTradesToday = this.getTodayExecutedTradeCount(istDayNow);
+        const dailyCapReached = !isForex && dailyTradesToday >= this.maxDailyTradesIst;
 
         let setupStatus = inDeadZone
             ? 'WAIT_DEAD_ZONE'
-            : trend4h === 'NEUTRAL'
-                ? 'WAIT_4H_TREND'
-                : 'SCANNING_IMBALANCE_LIQ';
+            : dailyCapReached
+                ? 'DAILY_CAP_REACHED'
+                : effectiveBias === 'NEUTRAL'
+                    ? 'WAIT_4H_TREND'
+                    : 'SCANNING_IMBALANCE_LIQ';
         let setupStatusLabel = inDeadZone
             ? '⏸️ DEAD-ZONE PAUSED (03:00–05:30 IST Fakeout Filter)'
-            : trend4h === 'NEUTRAL'
-                ? '⏳ 4H CHOP FILTER: WAITING FOR HH/HL OR LH/LL TREND'
-                : (!btcAllowsLong && trend4h === 'BULLISH') || (!btcAllowsShort && trend4h === 'BEARISH')
-                    ? `🛡️ BTC CORRELATION GUARD (BTC 4H ${btc4hTrend})`
-                    : '🦈 SCANNING ICT + SHARK LIQUIDITY SWEEPS';
+            : dailyCapReached
+                ? `🛑 DAILY CAP REACHED (${dailyTradesToday}/${this.maxDailyTradesIst} IST Executed Today)`
+                : effectiveBias === 'NEUTRAL'
+                    ? (optE.fallback1h ? '⏳ CHOP FILTER: 4H & 1H BOTH NEUTRAL' : '⏳ 4H CHOP FILTER: WAITING FOR HH/HL OR LH/LL TREND')
+                    : (!btcAllowsLong && effectiveBias === 'BULLISH') || (!btcAllowsShort && effectiveBias === 'BEARISH')
+                        ? `🛡️ BTC CORRELATION GUARD (BTC 4H ${btc4hTrend})`
+                        : `🦈 SCANNING ICT + SHARK LIQUIDITY SWEEPS (${biasSourceLabel})`;
         let targetZone = null;
 
         const makeTrade = (patType, side, slLvl, status, label, overrideEntry = null, extraMeta = {}) => {
             const fill = overrideEntry !== null ? overrideEntry : b.close;
             const rawSl = side === 'BUY' ? slLvl - currentAtr * 0.6 : slLvl + currentAtr * 0.6;
             const dist = side === 'BUY' ? fill - rawSl : rawSl - fill;
-            const rd = Math.min(fill * 0.022, Math.max(fill * minSlFloor, dist));
+            const rd = Math.min(fill * 0.022, Math.max(fill * optE.minSlFloor, dist));
             const sl = parseFloat((side === 'BUY' ? fill - rd : fill + rd).toFixed(4));
             const tp = parseFloat((side === 'BUY' ? fill + rd * 2.0 : fill - rd * 2.0).toFixed(4));
             const actualRisk = Math.abs(fill - sl);
@@ -3358,43 +3424,43 @@ class StrategyScanner {
         };
 
         // LEG B (Priority 1): ICT Liquidity Sweep -> MSS Displacement -> 15M FVG Retest + Reversal Close
-        if (!inDeadZone) {
+        if (!inDeadZone && !dailyCapReached) {
             for (let zi = ictZones.length - 1; zi >= 0; zi--) {
                 const z = ictZones[zi];
                 if (z.mitigated || closedIdx <= z.createdAt || closedIdx - z.createdAt > 48) continue;
-                if (z.side === 'BUY' && trend4h === 'BULLISH' && btcAllowsLong && ictBullOk && Math.min(b.low, p1.low) <= z.top && b.close >= z.bot && b.close > p1.close) {
-                    makeTrade('ICT_MSS_FVG', 'BUY', Math.min(z.slAnchor, b.low), 'READY_FOR_EXECUTION', '🟢 READY — ICT SWEEP → MSS FVG LONG', null, { sweptLevel: z.sweptLvl, chochLevel: z.chochLevel });
+                if (z.side === 'BUY' && effectiveBias === 'BULLISH' && btcAllowsLong && ictBullOk && Math.min(b.low, p1.low) <= z.top && b.close >= z.bot && b.close > p1.close) {
+                    makeTrade('ICT_MSS_FVG', 'BUY', Math.min(z.slAnchor, b.low), 'READY_FOR_EXECUTION', `🟢 READY — ICT SWEEP → MSS FVG LONG (${biasSourceLabel})`, null, { sweptLevel: z.sweptLvl, chochLevel: z.chochLevel });
                     break;
                 }
-                if (z.side === 'SELL' && trend4h === 'BEARISH' && btcAllowsShort && ictBearOk && Math.max(b.high, p1.high) >= z.bot && b.close <= z.top && b.close < p1.close) {
-                    makeTrade('ICT_MSS_FVG', 'SELL', Math.max(z.slAnchor, b.high), 'READY_FOR_EXECUTION', '🔴 READY — ICT SWEEP → MSS FVG SHORT', null, { sweptLevel: z.sweptLvl, chochLevel: z.chochLevel });
+                if (z.side === 'SELL' && effectiveBias === 'BEARISH' && btcAllowsShort && ictBearOk && Math.max(b.high, p1.high) >= z.bot && b.close <= z.top && b.close < p1.close) {
+                    makeTrade('ICT_MSS_FVG', 'SELL', Math.max(z.slAnchor, b.high), 'READY_FOR_EXECUTION', `🔴 READY — ICT SWEEP → MSS FVG SHORT (${biasSourceLabel})`, null, { sweptLevel: z.sweptLvl, chochLevel: z.chochLevel });
                     break;
                 }
             }
         }
 
-        // LEG A (Priority 2): Shark Institutional Rejection Sweep (>=45% wick, >=1.1x vol, 4H + 20/50 EMA)
-        if (!targetZone && !inDeadZone) {
-            if (sharkBullClosed && trend4h === 'BULLISH' && emaBull && btcAllowsLong) {
-                makeTrade('SHARK_SWEEP', 'BUY', sharkBullClosed.sweepLow, 'READY_FOR_EXECUTION', '🟢 READY — SHARK LIQUIDITY SWEEP LONG', null, { sweptLevel: sharkBullClosed.sweptLvl });
-            } else if (sharkBearClosed && trend4h === 'BEARISH' && emaBear && btcAllowsShort) {
-                makeTrade('SHARK_SWEEP', 'SELL', sharkBearClosed.sweepHigh, 'READY_FOR_EXECUTION', '🔴 READY — SHARK LIQUIDITY SWEEP SHORT', null, { sweptLevel: sharkBearClosed.sweptLvl });
+        // LEG A (Priority 2): Shark Institutional Sweep (Crypto Reclaim/2-Bar + 1H Fallback; Metals Strict 4H Rejection)
+        if (!targetZone && !inDeadZone && !dailyCapReached) {
+            if (sharkBullClosed && effectiveBias === 'BULLISH' && emaBull && btcAllowsLong) {
+                makeTrade('SHARK_SWEEP', 'BUY', sharkBullClosed.sweepLow, 'READY_FOR_EXECUTION', `🟢 READY — SHARK LIQUIDITY SWEEP LONG (${biasSourceLabel})`, null, { sweptLevel: sharkBullClosed.sweptLvl });
+            } else if (sharkBearClosed && effectiveBias === 'BEARISH' && emaBear && btcAllowsShort) {
+                makeTrade('SHARK_SWEEP', 'SELL', sharkBearClosed.sweepHigh, 'READY_FOR_EXECUTION', `🔴 READY — SHARK LIQUIDITY SWEEP SHORT (${biasSourceLabel})`, null, { sweptLevel: sharkBearClosed.sweptLvl });
             }
         }
 
         // WATCHING: Nearest aligned ICT Sweep->MSS FVG zone OR upcoming Shark Liquidity Pool
-        if (!targetZone && !inDeadZone) {
-            const bullIctW = (trend4h === 'BULLISH' && btcAllowsLong)
+        if (!targetZone && !inDeadZone && !dailyCapReached) {
+            const bullIctW = (effectiveBias === 'BULLISH' && btcAllowsLong)
                 ? [...ictZones].reverse().find(z => !z.mitigated && z.side === 'BUY' && closedIdx - z.createdAt <= 48 && currentPrice >= z.slAnchor)
                 : null;
-            const bearIctW = (trend4h === 'BEARISH' && btcAllowsShort)
+            const bearIctW = (effectiveBias === 'BEARISH' && btcAllowsShort)
                 ? [...ictZones].reverse().find(z => !z.mitigated && z.side === 'SELL' && closedIdx - z.createdAt <= 48 && currentPrice <= z.slAnchor)
                 : null;
-            const poolLowW = (trend4h === 'BULLISH' && btcAllowsLong)
-                ? [...activeLows].reverse().find(sw => !sw.swept && closedIdx - sw.idx >= 6 && closedIdx - sw.idx <= 96 && sw.price < currentPrice)
+            const poolLowW = (effectiveBias === 'BULLISH' && btcAllowsLong)
+                ? [...activeLows].reverse().find(sw => !sw.swept && closedIdx - sw.idx >= optE.minSwingAge && closedIdx - sw.idx <= 96 && sw.price < currentPrice)
                 : null;
-            const poolHighW = (trend4h === 'BEARISH' && btcAllowsShort)
-                ? [...activeHighs].reverse().find(sw => !sw.swept && closedIdx - sw.idx >= 6 && closedIdx - sw.idx <= 96 && sw.price > currentPrice)
+            const poolHighW = (effectiveBias === 'BEARISH' && btcAllowsShort)
+                ? [...activeHighs].reverse().find(sw => !sw.swept && closedIdx - sw.idx >= optE.minSwingAge && closedIdx - sw.idx <= 96 && sw.price > currentPrice)
                 : null;
 
             if (bullIctW) {
@@ -3410,14 +3476,17 @@ class StrategyScanner {
 
         const pocTxt = vpBig ? `$${vpBig.poc.toFixed(2)}` : 'N/A';
         const deltaStr = `${dr >= 0 ? '+' : ''}${(dr * 100).toFixed(0)}%`;
-        const corrCtx = isMetal ? 'Gold/Silver Independent' : isBtc ? 'BTC Primary' : `BTC:${btc4hTrend}`;
+        const corrCtx = isMetal ? 'Gold/Silver Strict 4H' : isBtc ? 'BTC Primary' : `BTC:${btc4hTrend}`;
         const activeIctBull = ictZones.filter(z => !z.mitigated && z.side === 'BUY' && closedIdx - z.createdAt <= 48).length;
         const activeIctBear = ictZones.filter(z => !z.mitigated && z.side === 'SELL' && closedIdx - z.createdAt <= 48).length;
+        const capTxt = isForex ? 'Alert-Only' : `Cap ${dailyTradesToday}/${this.maxDailyTradesIst} IST`;
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
-            : targetZone && setupStatus === 'READY_FOR_EXECUTION'
-                ? `Quantora [${targetZone.internalStrategyName}] (${targetZone.side}): 4H ${trend4h} | ${corrCtx} | Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
-                : `Quantora [ICT+Shark Sweep] (${trend4h} | ${corrCtx}): ${activeIctBull} Bull & ${activeIctBear} Bear ICT FVGs | ${activeLows.filter(x => !x.swept).length}L/${activeHighs.filter(x => !x.swept).length}H Pools | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
+            : dailyCapReached
+                ? `Daily limit reached (${dailyTradesToday}/${this.maxDailyTradesIst} trades executed today IST). Resumes next IST day.`
+                : targetZone && setupStatus === 'READY_FOR_EXECUTION'
+                    ? `Quantora [${targetZone.internalStrategyName}] (${targetZone.side}): ${biasSourceLabel} | ${corrCtx} | ${capTxt} | Delta ${deltaStr} | SL/TP 1:2.0 (if >1 lot: 50%@1:2 -> 1:3.5).`
+                    : `Quantora [Option E • ICT+Shark] (${biasSourceLabel} | ${corrCtx} | ${capTxt}): ${activeIctBull} Bull & ${activeIctBear} Bear ICT FVGs | ${activeLows.filter(x => !x.swept).length}L/${activeHighs.filter(x => !x.swept).length}H Pools | 48H POC ${pocTxt} | Delta ${deltaStr}.`;
 
         const payload15M = {
             symbol: targetSymbol,
@@ -3431,8 +3500,10 @@ class StrategyScanner {
             liveCandleOpen: liveCandle.open,
             candleClose: b.close,
             candleTime: new Date(b.time).toISOString(),
-            trend: trend4h,
-            trendConfluence: trend4h === 'BULLISH' ? 'BUY_ONLY' : trend4h === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT',
+            trend: effectiveBias,
+            macro4hTrend: trend4h,
+            trend1h,
+            trendConfluence: effectiveBias === 'BULLISH' ? 'BUY_ONLY' : effectiveBias === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT',
             ema4h: vpBig ? parseFloat(vpBig.poc.toFixed(4)) : parseFloat(b.close.toFixed(4)),
             ema200: vpBig ? parseFloat(vpBig.poc.toFixed(4)) : parseFloat(b.close.toFixed(4)),
             atr14: parseFloat(currentAtr.toFixed(4)),
@@ -3451,8 +3522,9 @@ class StrategyScanner {
             symbol: targetSymbol,
             activeStrategy: activeStrategyId,
             livePrice: currentPrice,
-            trend: trend4h,
+            trend: effectiveBias,
             macro4hTrend: trend4h,
+            trend1h,
             scalp15m: payload15M,
             intraday1h: payload15M,
             swing4h: null,
@@ -3859,6 +3931,37 @@ class StrategyScanner {
         return this.lastBalanceCheck;
     }
 
+    getIstDayKey(tsMs = Date.now()) {
+        const ms = Number.isFinite(Number(tsMs)) ? Number(tsMs) : Date.now();
+        return new Date(ms + 19800000).toISOString().slice(0, 10);
+    }
+
+    buildDailySignalSlotKey(sym, side, tsMs = Date.now()) {
+        const cleanSym = String(sym || 'UNKNOWN').toUpperCase();
+        const cleanSide = String(side || 'BUY').toUpperCase();
+        const bucket5m = Math.floor((Number(tsMs) || Date.now()) / 300000);
+        return `${cleanSym}_${cleanSide}_${bucket5m}`;
+    }
+
+    recordExecutedDailySlot(sym, side, tsMs = Date.now()) {
+        const dayKey = this.getIstDayKey(tsMs);
+        const slotKey = this.buildDailySignalSlotKey(sym, side, tsMs);
+        if (!this.dailyExecutedSlots.has(dayKey)) {
+            if (this.dailyExecutedSlots.size > 4) {
+                const oldest = [...this.dailyExecutedSlots.keys()].sort()[0];
+                if (oldest) this.dailyExecutedSlots.delete(oldest);
+            }
+            this.dailyExecutedSlots.set(dayKey, new Set());
+        }
+        this.dailyExecutedSlots.get(dayKey).add(slotKey);
+        return this.dailyExecutedSlots.get(dayKey).size;
+    }
+
+    getTodayExecutedTradeCount(dayKey = this.getIstDayKey()) {
+        const set = this.dailyExecutedSlots.get(dayKey);
+        return set ? set.size : 0;
+    }
+
     resetHistoryFrom(fromIso) {
         const parsed = fromIso ? new Date(fromIso) : new Date('2026-12-26T00:00:00+05:30');
         const cutoffMs = Number.isNaN(parsed.getTime()) ? new Date('2026-12-26T00:00:00+05:30').getTime() : parsed.getTime();
@@ -3866,6 +3969,12 @@ class StrategyScanner {
         this.statsStartMs = cutoffMs;
         this.executionAuditLogs = this.executionAuditLogs.filter(x => new Date(x.time || 0).getTime() >= cutoffMs);
         this.shadowSignals = this.shadowSignals.filter(x => new Date(x.time || 0).getTime() >= cutoffMs);
+        this.dailyExecutedSlots.clear();
+        for (const r of this.executionAuditLogs) {
+            if (String(r.status || '').toUpperCase() === 'EXECUTED' && !isForexAnalysisSymbol(r.symbol)) {
+                this.recordExecutedDailySlot(r.symbol, r.side, new Date(r.time || 0).getTime());
+            }
+        }
         if (this.latestStatus?.lastSignal?.time && new Date(this.latestStatus.lastSignal.time).getTime() < cutoffMs) {
             this.latestStatus.lastSignal = null;
         }
@@ -3894,6 +4003,12 @@ class StrategyScanner {
                     shadowExitPrice: r.shadowExitPrice || null,
                     shadowClosedAt: r.shadowClosedAt ? new Date(r.shadowClosedAt).toISOString() : null
                 }));
+                this.dailyExecutedSlots.clear();
+                for (const r of this.executionAuditLogs) {
+                    if (String(r.status || '').toUpperCase() === 'EXECUTED' && !isForexAnalysisSymbol(r.symbol)) {
+                        this.recordExecutedDailySlot(r.symbol, r.side, new Date(r.time || 0).getTime());
+                    }
+                }
                 this.shadowSignals = this.executionAuditLogs.filter(r => {
                     const st = String(r.status || '').toUpperCase();
                     return (st === 'BLOCKED_MARGIN' || st === 'REJECTED') &&
@@ -4007,6 +4122,9 @@ class StrategyScanner {
             shadowExitPrice: entry.shadowExitPrice || null,
             shadowClosedAt: entry.shadowClosedAt || null
         };
+        if (rawStatus === 'EXECUTED' && !isForexAnalysisSymbol(normalized.symbol)) {
+            this.recordExecutedDailySlot(normalized.symbol, normalized.side, new Date(normalized.time).getTime());
+        }
         if (!entry.skipGlobalMemory) {
             this.executionAuditLogs.unshift(normalized);
             if (this.executionAuditLogs.length > 80) this.executionAuditLogs.pop();
@@ -4617,6 +4735,16 @@ class StrategyScanner {
             if (!(liveRiskDist > 0 && liveRewardDist > 0) || liveActualRrr < 2.0) {
                 this.logMessage(
                     `⏭️ [SKIPPED < 1:2.0 RRR - ${sym}] Live R:R is 1:${liveActualRrr.toFixed(2)} (< minimum 1:2.0). No trade given.`
+                );
+                return;
+            }
+
+            // Hard Portfolio Daily Cap (Max 3 Executed Trades / Day IST)
+            const istDay = this.getIstDayKey(nowMs);
+            const tradesTodayCount = this.getTodayExecutedTradeCount(istDay);
+            if (tradesTodayCount >= this.maxDailyTradesIst) {
+                this.logMessage(
+                    `🛑 [DAILY CAP ${tradesTodayCount}/${this.maxDailyTradesIst} IST - ${sym}] Daily portfolio limit (${this.maxDailyTradesIst} trades/day IST) reached for ${istDay}. Skipping ${zone.side} (${subStrategyName}).`
                 );
                 return;
             }
@@ -5252,6 +5380,9 @@ class StrategyScanner {
             activeStrategy,
             executionMode: 'REALTIME_WS_60S_CANDLES',
             scanIntervalSeconds: Math.round(this.intervalMs / 1000),
+            dailyDayIst: this.getIstDayKey(),
+            dailyTradesToday: this.getTodayExecutedTradeCount(),
+            dailyTradeLimit: this.maxDailyTradesIst,
             riskPolicy: {
                 activeStrategy,
                 capitalRiskPercent: Number(liveConf.risk?.capital_risk_percent || 2.0),
@@ -5259,7 +5390,8 @@ class StrategyScanner {
                 multiStepTrailingEnabled: liveConf.risk?.multi_step_trailing !== false,
                 halfRiskShieldEnabled: liveConf.risk?.half_risk_shield === true,
                 dynamicTpExtensionEnabled: liveConf.risk?.dynamic_tp_extension === true,
-                deadZoneEnabled: liveConf.risk?.dead_zone_enabled === true
+                deadZoneEnabled: liveConf.risk?.dead_zone_enabled === true,
+                maxDailyTradesIst: this.maxDailyTradesIst
             },
             livePrices: livePricesObj,
             forexSpotPrices: forexSpotPricesObj,
