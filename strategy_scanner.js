@@ -3534,11 +3534,331 @@ class StrategyScanner {
     }
 
     /**
+     * Strategy #2: QUANTORA_MATH_1H_15M (C13 — Pure Indicator-Free Mathematical MTF Engine)
+     * Zero Indicators (No EMA/RSI/MACD/ATR):
+     * 1. 1H Pure (4,2) HH+HL / LH+LL Swing Structure
+     * 2. 15M Liquidity Sweep -> Market Structure Shift (MSS/CHoCH) + Displacement FVG
+     * 3. 50% FVG Equilibrium Limit Entry with MedR(20) SL Buffer (min 0.70% Crypto / 0.45% Gold) & 1:2.0 R:R
+     */
+    async analyzePureMath1h15m(targetSymbol = this.symbol) {
+        const activeStrategyId = 'QUANTORA_MATH_1H_15M';
+        const normSym = String(targetSymbol || '').toUpperCase();
+        const isMetal = isGoldOrSilverAsset(normSym);
+        const minSlFloor = isMetal ? 0.0045 : 0.007;
+
+        const candles15m = await this.fetchDeltaCandles(targetSymbol, '15', 10);
+        if (!Array.isArray(candles15m) || candles15m.length < 230) {
+            return {
+                symbol: targetSymbol,
+                error: 'INSUFFICIENT_DATA',
+                message: `Need 230+ 15M candles for Pure-Math 1H->15M Strategy; got ${candles15m?.length || 0}`
+            };
+        }
+
+        this.reconcileShadowSignalsWithCandles(targetSymbol, candles15m);
+
+        const closedIdx = candles15m.length - 2;
+        const b = candles15m[closedIdx];
+        const liveCandle = candles15m[candles15m.length - 1];
+        const wsTickPrice = this.livePrices ? this.livePrices.get(normSym) : null;
+        const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : liveCandle.close;
+        const isForex = isForexAnalysisSymbol(targetSymbol);
+        const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(normSym) || null) : null;
+
+        const deadZoneEnabled = loadConfig().risk?.dead_zone_enabled === true;
+        const dIst = new Date(b.time + 19800000);
+        const minsIst = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
+        const inDeadZone = deadZoneEnabled && minsIst >= 180 && minsIst < 330;
+
+        // 1. Causal 1H Strict Swing Structure (HH+HL vs LH+LL, zero indicators)
+        const htf1h = this.buildHigherTfSeries(candles15m, closedIdx, 3600000);
+        const h1Idx = htf1h.endMap[closedIdx];
+        let strict1hTrend = 'NEUTRAL';
+        if (h1Idx >= 12) {
+            const hBars = htf1h.bars;
+            const swH = [];
+            const swL = [];
+            for (let i = 4; i <= h1Idx - 2; i++) {
+                let isH = true;
+                let isL = true;
+                for (let k = i - 4; k <= i + 2; k++) {
+                    if (k === i) continue;
+                    if (hBars[k].high >= hBars[i].high) isH = false;
+                    if (hBars[k].low <= hBars[i].low) isL = false;
+                }
+                if (isH) swH.push(hBars[i].high);
+                if (isL) swL.push(hBars[i].low);
+            }
+            if (swH.length >= 2 && swL.length >= 2) {
+                const h2 = swH[swH.length - 1];
+                const h1 = swH[swH.length - 2];
+                const l2 = swL[swL.length - 1];
+                const l1 = swL[swL.length - 2];
+                const c1h = hBars[h1Idx].close;
+                if (h2 > h1 && l2 > l1 && c1h > l2) strict1hTrend = 'BULLISH';
+                else if (h2 < h1 && l2 < l1 && c1h < h2) strict1hTrend = 'BEARISH';
+            }
+        }
+
+        // 2. Causal 15M Swings -> Sweep -> MSS/CHoCH Break + FVG Detection (pure MedR geometry)
+        const medRange = this.computeMedianCandleRange(candles15m, closedIdx + 1, 20) || Math.max(1e-6, b.high - b.low);
+        const highs = [];
+        const lows = [];
+        for (let i = 4; i <= closedIdx - 2; i++) {
+            let isH = true;
+            let isL = true;
+            for (let k = i - 4; k <= i + 2; k++) {
+                if (k === i) continue;
+                if (candles15m[k].high >= candles15m[i].high) isH = false;
+                if (candles15m[k].low <= candles15m[i].low) isL = false;
+            }
+            if (isH) highs.push({ idx: i, confirmedAt: i + 2, price: candles15m[i].high, swept: false });
+            if (isL) lows.push({ idx: i, confirmedAt: i + 2, price: candles15m[i].low, swept: false });
+        }
+
+        const activeHighs = [];
+        const activeLows = [];
+        let shPtr = 0;
+        let slPtr = 0;
+        let rBull = null;
+        let rBear = null;
+        const mssZones = [];
+
+        const walkStart = Math.max(40, closedIdx - 280);
+        for (let idx = 4; idx <= closedIdx; idx++) {
+            while (shPtr < highs.length && highs[shPtr].confirmedAt <= idx) {
+                activeHighs.push({ ...highs[shPtr++] });
+                if (activeHighs.length > 24) activeHighs.shift();
+            }
+            while (slPtr < lows.length && lows[slPtr].confirmedAt <= idx) {
+                activeLows.push({ ...lows[slPtr++] });
+                if (activeLows.length > 24) activeLows.shift();
+            }
+            if (idx < walkStart) continue;
+
+            const bar = candles15m[idx];
+            const med = this.computeMedianCandleRange(candles15m, idx + 1, 20) || medRange;
+
+            for (let k = activeLows.length - 1; k >= 0; k--) {
+                const sw = activeLows[k];
+                if (idx - sw.idx > 96 || idx - sw.idx < 4) continue;
+                if (!sw.swept && bar.low < sw.price - med * 0.08) {
+                    sw.swept = true;
+                    const oppH = activeHighs.filter(h => h.idx < idx && h.idx >= sw.idx - 20).slice(-1)[0] || activeHighs[activeHighs.length - 1];
+                    if (oppH) rBull = { sweepBar: idx, sweepLow: bar.low, choch: oppH.price, sweptLvl: sw.price };
+                    break;
+                }
+            }
+            if (rBull) {
+                if (idx - rBull.sweepBar > 14) rBull = null;
+                else if (bar.low < rBull.sweepLow) rBull.sweepLow = bar.low;
+            }
+
+            for (let k = activeHighs.length - 1; k >= 0; k--) {
+                const sw = activeHighs[k];
+                if (idx - sw.idx > 96 || idx - sw.idx < 4) continue;
+                if (!sw.swept && bar.high > sw.price + med * 0.08) {
+                    sw.swept = true;
+                    const oppL = activeLows.filter(l => l.idx < idx && l.idx >= sw.idx - 20).slice(-1)[0] || activeLows[activeLows.length - 1];
+                    if (oppL) rBear = { sweepBar: idx, sweepHigh: bar.high, choch: oppL.price, sweptLvl: sw.price };
+                    break;
+                }
+            }
+            if (rBear) {
+                if (idx - rBear.sweepBar > 14) rBear = null;
+                else if (bar.high > rBear.sweepHigh) rBear.sweepHigh = bar.high;
+            }
+
+            if (rBull && bar.close > rBull.choch && bar.close > bar.open) {
+                let fvg = null;
+                for (let m = Math.max(2, rBull.sweepBar); m <= idx; m++) {
+                    const cm = candles15m[m];
+                    const p2 = candles15m[m - 2];
+                    if (cm.low > p2.high && cm.low - p2.high >= med * 0.15) {
+                        fvg = { top: cm.low, bot: p2.high, mid: (cm.low + p2.high) / 2 };
+                    }
+                }
+                if (fvg) {
+                    mssZones.push({ side: 'BUY', createdAt: idx, ...fvg, slAnchor: rBull.sweepLow, sweptLvl: rBull.sweptLvl, chochLevel: rBull.choch, mitigated: false, tappedOnClosedBar: false });
+                }
+                rBull = null;
+            }
+
+            if (rBear && bar.close < rBear.choch && bar.close < bar.open) {
+                let fvg = null;
+                for (let m = Math.max(2, rBear.sweepBar); m <= idx; m++) {
+                    const cm = candles15m[m];
+                    const p2 = candles15m[m - 2];
+                    if (cm.high < p2.low && p2.low - cm.high >= med * 0.15) {
+                        fvg = { top: p2.low, bot: cm.high, mid: (p2.low + cm.high) / 2 };
+                    }
+                }
+                if (fvg) {
+                    mssZones.push({ side: 'SELL', createdAt: idx, ...fvg, slAnchor: rBear.sweepHigh, sweptLvl: rBear.sweptLvl, chochLevel: rBear.choch, mitigated: false, tappedOnClosedBar: false });
+                }
+                rBear = null;
+            }
+
+            for (const z of mssZones) {
+                if (z.mitigated || idx <= z.createdAt) continue;
+                if (z.side === 'BUY') {
+                    if (bar.close < z.slAnchor) z.mitigated = true;
+                    else if (idx < closedIdx && bar.low <= z.mid) z.mitigated = true;
+                    else if (idx === closedIdx && bar.low <= z.mid && bar.close >= z.slAnchor) z.tappedOnClosedBar = true;
+                } else {
+                    if (bar.close > z.slAnchor) z.mitigated = true;
+                    else if (idx < closedIdx && bar.high >= z.mid) z.mitigated = true;
+                    else if (idx === closedIdx && bar.high >= z.mid && bar.close <= z.slAnchor) z.tappedOnClosedBar = true;
+                }
+            }
+        }
+
+        let setupStatus = inDeadZone
+            ? 'WAIT_DEAD_ZONE'
+            : strict1hTrend === 'NEUTRAL'
+                ? 'WAIT_1H_STRUCTURE'
+                : 'SCANNING_MSS_FVG_50';
+        let setupStatusLabel = inDeadZone
+            ? '⏸️ DEAD-ZONE PAUSED (03:00–05:30 IST Fakeout Filter)'
+            : strict1hTrend === 'NEUTRAL'
+                ? '⏳ 1H PURE STRUCTURE NEUTRAL (Awaiting Confirmed HH+HL or LH+LL)'
+                : `📐 PURE-MATH SCANNING 15M SWEEP → MSS + 50% FVG (1H ${strict1hTrend})`;
+        let targetZone = null;
+
+        const buildMathTrade = (z, status, label) => {
+            const fill = z.mid;
+            const rawDist = z.side === 'BUY'
+                ? fill - (Math.min(z.slAnchor, b.low) - medRange * 0.4)
+                : (Math.max(z.slAnchor, b.high) + medRange * 0.4) - fill;
+            const dist = Math.min(fill * 0.025, Math.max(fill * minSlFloor, rawDist));
+            const slVal = parseFloat((z.side === 'BUY' ? fill - dist : fill + dist).toFixed(4));
+            const tpVal = parseFloat((z.side === 'BUY' ? fill + dist * 2.0 : fill - dist * 2.0).toFixed(4));
+            const actualRisk = Math.abs(fill - slVal);
+            const actualReward = Math.abs(tpVal - fill);
+            if (!(actualRisk > 0) || (actualReward / actualRisk) < 1.99) return;
+            const distUsd = parseFloat((fill - currentPrice).toFixed(4));
+            const distPct = parseFloat(((distUsd / Math.max(1e-8, currentPrice)) * 100).toFixed(2));
+            setupStatus = status;
+            setupStatusLabel = label;
+            targetZone = {
+                type: status === 'READY_FOR_EXECUTION' ? 'PURE_MATH_MSS_FVG' : 'PURE_MATH_FVG_WATCH',
+                internalStrategy: 'PURE_MATH_MSS_FVG',
+                internalStrategyName: 'Pure-Math 1H→15M MSS + 50% FVG',
+                side: z.side,
+                top: parseFloat(z.top.toFixed(4)),
+                bottom: parseFloat(z.bot.toFixed(4)),
+                strategyTag: activeStrategyId,
+                tradeCategory: '🎯 INTRADAY • Pure-Math 1H→15M',
+                expectedDuration: '~2 to 10 Hours',
+                timeframe: '15M',
+                entryLimit: parseFloat(fill.toFixed(4)),
+                sl: slVal,
+                tp: tpVal,
+                riskDist: parseFloat(actualRisk.toFixed(4)),
+                rewardDist: parseFloat(actualReward.toFixed(4)),
+                riskPct: parseFloat(((actualRisk / fill) * 100).toFixed(2)),
+                rr: 2.0,
+                rrr: '1:2',
+                sweptLevel: z.sweptLvl,
+                chochLevel: z.chochLevel,
+                time: candles15m[z.createdAt]?.time || b.time,
+                createdIdx: z.createdAt,
+                distanceUsd: distUsd,
+                distancePct: distPct
+            };
+        };
+
+        if (!inDeadZone && strict1hTrend !== 'NEUTRAL') {
+            for (let zi = mssZones.length - 1; zi >= 0; zi--) {
+                const z = mssZones[zi];
+                if (z.mitigated || (closedIdx - z.createdAt) > 48) continue;
+                const liveLowHit = Math.min(liveCandle.low, currentPrice) <= z.mid && liveCandle.low >= z.slAnchor && currentPrice >= z.slAnchor;
+                const liveHighHit = Math.max(liveCandle.high, currentPrice) >= z.mid && liveCandle.high <= z.slAnchor && currentPrice <= z.slAnchor;
+                if (z.side === 'BUY' && strict1hTrend === 'BULLISH' && (z.tappedOnClosedBar || liveLowHit)) {
+                    buildMathTrade(z, 'READY_FOR_EXECUTION', '🟢 READY — PURE-MATH 15M SWEEP → MSS 50% FVG LONG (1H BULLISH)');
+                    break;
+                }
+                if (z.side === 'SELL' && strict1hTrend === 'BEARISH' && (z.tappedOnClosedBar || liveHighHit)) {
+                    buildMathTrade(z, 'READY_FOR_EXECUTION', '🔴 READY — PURE-MATH 15M SWEEP → MSS 50% FVG SHORT (1H BEARISH)');
+                    break;
+                }
+            }
+            if (!targetZone) {
+                const watchZ = [...mssZones].reverse().find(z =>
+                    !z.mitigated &&
+                    (closedIdx - z.createdAt) <= 48 &&
+                    ((z.side === 'BUY' && strict1hTrend === 'BULLISH' && currentPrice >= z.slAnchor) ||
+                     (z.side === 'SELL' && strict1hTrend === 'BEARISH' && currentPrice <= z.slAnchor))
+                );
+                if (watchZ) {
+                    buildMathTrade(watchZ, 'WATCHING_QUANTORA_SETUP', `👀 WATCHING 50% MSS FVG LIMIT ZONE ($${watchZ.mid.toFixed(4)})`);
+                }
+            }
+        }
+
+        const activeBullCount = mssZones.filter(z => !z.mitigated && z.side === 'BUY' && (closedIdx - z.createdAt) <= 48).length;
+        const activeBearCount = mssZones.filter(z => !z.mitigated && z.side === 'SELL' && (closedIdx - z.createdAt) <= 48).length;
+        const simpleExplanation = inDeadZone
+            ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
+            : (targetZone && setupStatus === 'READY_FOR_EXECUTION')
+                ? `Pure-Math C13 (${targetZone.side}): 1H Strict ${strict1hTrend} | 15M Sweep → MSS + 50% FVG Fill @ $${targetZone.entryLimit} | 0 Indicators | SL/TP 1:2.0.`
+                : `Pure-Math 1H→15M C13 (1H ${strict1hTrend} | 0 Indicators): ${activeBullCount} Bull & ${activeBearCount} Bear MSS FVGs | MedR(20) $${medRange.toFixed(4)}.`;
+
+        const payload15M = {
+            symbol: targetSymbol,
+            activeStrategy: activeStrategyId,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            timeframe: '15M',
+            resolution: '15',
+            livePrice: currentPrice,
+            liveCandleOpen: liveCandle.open,
+            candleClose: b.close,
+            candleTime: new Date(b.time).toISOString(),
+            trend: strict1hTrend,
+            trendConfluence: strict1hTrend === 'BULLISH' ? 'BUY_ONLY' : (strict1hTrend === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT'),
+            ema4h: parseFloat(b.close.toFixed(4)),
+            ema200: parseFloat(b.close.toFixed(4)),
+            atr14: parseFloat(medRange.toFixed(4)),
+            setupBuilt: setupStatus === 'READY_FOR_EXECUTION',
+            setupStatus,
+            setupStatusLabel,
+            targetZone,
+            tradeCategory: '🎯 INTRADAY',
+            expectedDuration: '~2 to 10 Hours',
+            simpleExplanation,
+            analysisTime: new Date().toISOString()
+        };
+
+        return {
+            symbol: targetSymbol,
+            activeStrategy: activeStrategyId,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            livePrice: currentPrice,
+            trend: strict1hTrend,
+            macro4hTrend: strict1hTrend,
+            trend1h: strict1hTrend,
+            scalp15m: payload15M,
+            intraday1h: payload15M,
+            swing4h: null,
+            bestSetup: payload15M,
+            analysisTime: new Date().toISOString()
+        };
+    }
+
+    /**
      * Multi-Timeframe Quantora Strategy Dispatcher
      */
     async analyzeMultiTimeframe(targetSymbol = this.symbol, strategyOverride = null) {
         try {
-            return await this.analyzeQuantoraLiqImbMultiTimeframe(targetSymbol, strategyOverride);
+            const selected = normalizeStrategyId(strategyOverride || loadConfig().risk?.active_strategy);
+            if (selected === 'QUANTORA_MATH_1H_15M') {
+                return await this.analyzePureMath1h15m(targetSymbol);
+            }
+            return await this.analyzeQuantoraLiqImbMultiTimeframe(targetSymbol, selected);
         } catch(err) {
             return {
                 symbol: targetSymbol,
@@ -3569,7 +3889,7 @@ class StrategyScanner {
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
             const maxTrackLockR = dynamicTpEnabled
                 ? 4.55
-                : (activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
+                : (activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
                     ? 3.95
                     : (multiStepEnabled ? 1.65 : (halfShieldEnabled ? -0.45 : -999));
             const newMap = new Map();
