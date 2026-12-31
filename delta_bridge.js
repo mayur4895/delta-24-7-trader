@@ -40,7 +40,11 @@ let runtimeDeltaOverride = null; // Synced Admin API credentials persisted in Po
 let runtimeTrader2Override = null; // Synced Trader #2 API credentials persisted in Postgres across Render restarts
 let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persisted in Postgres across Render restarts
 
-function normalizeStrategyId(_raw) {
+function normalizeStrategyId(raw) {
+    const clean = String(raw || '').trim().toUpperCase();
+    if (clean === 'QUANTORA_DLE_4H_1H_15M' || clean === 'DLE_4H_1H_15M') {
+        return 'QUANTORA_DLE_4H_1H_15M';
+    }
     return 'QUANTORA_SMC_OB_FVG_15M';
 }
 

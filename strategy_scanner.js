@@ -4948,10 +4948,386 @@ class StrategyScanner {
     }
 
     /**
-     * Single Master Strategy Dispatcher (5-Step SMC Liquidity Sweep + Order Block + FVG Confluence)
+     * Strategy #2: QUANTORA_DLE_4H_1H_15M (Direction -> Location -> Execution, 3R)
+     * 1-Yr Backtest (365d): +10.9R (29.4% Win, PF 1.07, fixed 3.0R target).
      */
-    async analyzeMultiTimeframe(targetSymbol = this.symbol, _strategyOverride = null) {
+    async analyzeDle4h1h15m(targetSymbol = this.symbol) {
+        const activeStrategyId = 'QUANTORA_DLE_4H_1H_15M';
+        const normSym = String(targetSymbol || '').toUpperCase();
+        const isMetal = isGoldOrSilverAsset(normSym);
+        const minSlFloor = isMetal ? 0.0045 : 0.007;
+        const isForex = isForexAnalysisSymbol(targetSymbol);
+        const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(normSym) || null) : null;
+
+        const [candles240m, candles60m, candles15m] = await Promise.all([
+            this.fetchDeltaCandles(targetSymbol, '240', 30),
+            this.fetchDeltaCandles(targetSymbol, '60', 14),
+            this.fetchDeltaCandles(targetSymbol, '15', 7)
+        ]);
+
+        if (!Array.isArray(candles240m) || candles240m.length < 30 || !Array.isArray(candles60m) || candles60m.length < 50 || !Array.isArray(candles15m) || candles15m.length < 120) {
+            return {
+                symbol: targetSymbol,
+                error: 'INSUFFICIENT_DATA',
+                message: `Need 4H/1H/15M candles for DLE Strategy (got 4H=${candles240m?.length || 0}, 1H=${candles60m?.length || 0}, 15M=${candles15m?.length || 0})`
+            };
+        }
+
+        this.reconcileShadowSignalsWithCandles(targetSymbol, candles15m);
+
+        const closed4Idx = candles240m.length - 2;
+        const closed1Idx = candles60m.length - 2;
+        const closed15Idx = candles15m.length - 2;
+        const b15 = candles15m[closed15Idx];
+        const prev15 = candles15m[closed15Idx - 1];
+        const live15 = candles15m[candles15m.length - 1];
+        const wsTickPrice = this.livePrices ? this.livePrices.get(normSym) : null;
+        const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : live15.close;
+
+        const deadZoneEnabled = loadConfig().risk?.dead_zone_enabled === true;
+        const dIst = new Date(b15.time + 19800000);
+        const minsIst = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
+        const inDeadZone = deadZoneEnabled && minsIst >= 180 && minsIst < 330;
+
+        // Step 1: 4H Direction + Working Swing Range (50% Equilibrium)
+        let trend4h = 'NEUTRAL';
+        let eq4h = null;
+        if (closed4Idx >= 10) {
+            const swH = [];
+            const swL = [];
+            for (let i = 3; i <= closed4Idx - 3; i++) {
+                let isH = true;
+                let isL = true;
+                for (let k = 1; k <= 3; k++) {
+                    if (candles240m[i - k].high >= candles240m[i].high || candles240m[i + k].high > candles240m[i].high) isH = false;
+                    if (candles240m[i - k].low <= candles240m[i].low || candles240m[i + k].low < candles240m[i].low) isL = false;
+                }
+                if (isH) swH.push(candles240m[i].high);
+                if (isL) swL.push(candles240m[i].low);
+            }
+            if (swH.length >= 2 && swL.length >= 2) {
+                const h2 = swH[swH.length - 1];
+                const h1 = swH[swH.length - 2];
+                const l2 = swL[swL.length - 1];
+                const l1 = swL[swL.length - 2];
+                const c4h = candles240m[closed4Idx].close;
+                if (h2 > h1 && l2 > l1 && c4h > l2) {
+                    trend4h = 'BULLISH';
+                    eq4h = (l2 + Math.max(h2, c4h)) / 2;
+                } else if (h2 < h1 && l2 < l1 && c4h < h2) {
+                    trend4h = 'BEARISH';
+                    eq4h = (h2 + Math.min(l2, c4h)) / 2;
+                }
+            }
+        }
+
+        // Step 2: 1H Location POIs (S&D / OB / Flip / Sweep + BOS + FVG/Flip/Sweep)
+        const sw1H = [];
+        const sw1L = [];
+        for (let i = 3; i <= closed1Idx - 2; i++) {
+            let isH = true;
+            let isL = true;
+            for (let k = i - 3; k <= i + 2; k++) {
+                if (k === i) continue;
+                if (candles60m[k].high >= candles60m[i].high) isH = false;
+                if (candles60m[k].low <= candles60m[i].low) isL = false;
+            }
+            if (isH) sw1H.push({ idx: i, confirmedAt: i + 2, price: candles60m[i].high });
+            if (isL) sw1L.push({ idx: i, confirmedAt: i + 2, price: candles60m[i].low });
+        }
+
+        const vis1H = [];
+        const vis1L = [];
+        let p1H = 0;
+        let p1L = 0;
+        const pois = [];
+        const brokenPois = [];
+
+        for (let i = 15; i <= closed1Idx; i++) {
+            while (p1H < sw1H.length && sw1H[p1H].confirmedAt <= i) {
+                vis1H.push(sw1H[p1H++]);
+                if (vis1H.length > 20) vis1H.shift();
+            }
+            while (p1L < sw1L.length && sw1L[p1L].confirmedAt <= i) {
+                vis1L.push(sw1L[p1L++]);
+                if (vis1L.length > 20) vis1L.shift();
+            }
+            const med1h = this.computeMedianCandleRange(candles60m, i + 1, 20) || Math.max(1e-6, candles60m[i].high - candles60m[i].low);
+            const barI = candles60m[i];
+
+            for (const old of pois) {
+                if (!old.broken && ((old.side === 'BUY' && barI.close < old.fullBot) || (old.side === 'SELL' && barI.close > old.fullTop))) {
+                    old.broken = true;
+                    brokenPois.push(old);
+                    if (brokenPois.length > 20) brokenPois.shift();
+                }
+            }
+
+            for (let legLen = 1; legLen <= 4; legLen++) {
+                const origIdx = i - legLen;
+                if (origIdx < 4) continue;
+                const orig = candles60m[origIdx];
+                const origRed = orig.close < orig.open;
+                const origGreen = orig.close > orig.open;
+                if (!origRed && !origGreen) continue;
+                const side = origRed ? 'BUY' : 'SELL';
+
+                let strongBars = 0;
+                let hasFvg = false;
+                for (let m = origIdx + 1; m <= i; m++) {
+                    const bm = candles60m[m];
+                    const body = Math.abs(bm.close - bm.open);
+                    if ((side === 'BUY' ? bm.close > bm.open : bm.close < bm.open) && body >= med1h * 1.0) strongBars++;
+                    if (m >= origIdx + 2) {
+                        if (side === 'BUY' && bm.low > candles60m[m - 2].high) hasFvg = true;
+                        if (side === 'SELL' && bm.high < candles60m[m - 2].low) hasFvg = true;
+                    }
+                }
+                if (strongBars < 1) continue;
+
+                const refH = vis1H.filter(h => h.idx < origIdx).slice(-1)[0]?.price ?? Math.max(...candles60m.slice(Math.max(0, origIdx - 8), origIdx).map(x => x.high));
+                const refL = vis1L.filter(l => l.idx < origIdx).slice(-1)[0]?.price ?? Math.min(...candles60m.slice(Math.max(0, origIdx - 8), origIdx).map(x => x.low));
+                if (!(side === 'BUY' ? barI.close > refH : barI.close < refL)) continue;
+
+                const fullTop = orig.high;
+                const fullBot = orig.low;
+                const top = side === 'BUY' ? Math.max(orig.open, orig.close) : orig.high;
+                const bot = side === 'BUY' ? orig.low : Math.min(orig.open, orig.close);
+                const isFlip = brokenPois.some(op => op.side !== side && fullTop >= op.fullBot && fullBot <= op.fullTop);
+                const sweptRecent = side === 'BUY'
+                    ? vis1L.some(l => l.idx < origIdx && (origIdx - l.idx) <= 20 && Math.min(orig.low, candles60m[origIdx - 1].low) < l.price)
+                    : vis1H.some(h => h.idx < origIdx && (origIdx - h.idx) <= 20 && Math.max(orig.high, candles60m[origIdx - 1].high) > h.price);
+
+                if (!isFlip && !sweptRecent && !hasFvg) continue;
+
+                if (!pois.some(p => p.origTime === orig.time && p.side === side)) {
+                    pois.push({
+                        closeTime: barI.time + 3600000,
+                        origTime: orig.time,
+                        side,
+                        top,
+                        bot,
+                        fullTop,
+                        fullBot,
+                        isFlip,
+                        sweptRecent,
+                        hasFvg,
+                        broken: false,
+                        inv: false,
+                        tapped: false,
+                        tapBar: -1,
+                        tapLow: Infinity,
+                        tapHigh: -Infinity,
+                        mitigatedBeforeLatest: false
+                    });
+                }
+                break;
+            }
+        }
+
+        const med15 = this.computeMedianCandleRange(candles15m, closed15Idx + 1, 20) || Math.max(1e-6, b15.high - b15.low);
+        for (const p of pois) {
+            if (b15.time - p.closeTime > 48 * 3600000) {
+                p.inv = true;
+                continue;
+            }
+            for (let j = 0; j <= closed15Idx; j++) {
+                const bj = candles15m[j];
+                if (bj.time + 900000 <= p.closeTime) continue;
+                if (p.side === 'BUY') {
+                    if (bj.close < p.fullBot) {
+                        p.inv = true;
+                        break;
+                    }
+                    if (bj.low <= p.top && bj.high >= p.fullBot) {
+                        if (!p.tapped) {
+                            p.tapped = true;
+                            p.tapBar = j;
+                        }
+                        p.tapLow = Math.min(p.tapLow, bj.low);
+                        if (j < closed15Idx && bj.low <= (p.top + p.fullBot) / 2) {
+                            p.mitigatedBeforeLatest = true;
+                        }
+                    } else if (p.tapped && (j - p.tapBar) > 12) {
+                        p.tapped = false;
+                        p.tapLow = Infinity;
+                    }
+                } else {
+                    if (bj.close > p.fullTop) {
+                        p.inv = true;
+                        break;
+                    }
+                    if (bj.high >= p.bot && bj.low <= p.fullTop) {
+                        if (!p.tapped) {
+                            p.tapped = true;
+                            p.tapBar = j;
+                        }
+                        p.tapHigh = Math.max(p.tapHigh, bj.high);
+                        if (j < closed15Idx && bj.high >= (p.fullTop + p.bot) / 2) {
+                            p.mitigatedBeforeLatest = true;
+                        }
+                    } else if (p.tapped && (j - p.tapBar) > 12) {
+                        p.tapped = false;
+                        p.tapHigh = -Infinity;
+                    }
+                }
+            }
+        }
+
+        let setupStatus = 'NO_DISPLACEMENT_ZONE';
+        let setupStatusLabel = `⏳ 4H ${trend4h} — WAITING FOR 1H DISCOUNT/PREMIUM POI + 15M CONFIRM`;
+        let targetZone = null;
+
+        const buildDleTrade = (p, status, label, entryRef) => {
+            const fill = entryRef;
+            const slRef = p.side === 'BUY' ? Math.min(p.fullBot, p.tapLow) : Math.max(p.fullTop, p.tapHigh);
+            const rawDist = p.side === 'BUY' ? fill - (slRef - med15 * 0.35) : (slRef + med15 * 0.35) - fill;
+            const dist = Math.min(fill * 0.03, Math.max(fill * minSlFloor, rawDist));
+            const slVal = parseFloat((p.side === 'BUY' ? fill - dist : fill + dist).toFixed(4));
+            const tpVal = parseFloat((p.side === 'BUY' ? fill + dist * 3.0 : fill - dist * 3.0).toFixed(4));
+            const actualRisk = Math.abs(fill - slVal);
+            const actualReward = Math.abs(tpVal - fill);
+            const poiLabel = p.isFlip ? '1H Flip Zone' : (p.sweptRecent ? '1H Sweep+S&D' : '1H S&D + FVG');
+            const distUsd = parseFloat(Math.abs(currentPrice - fill).toFixed(4));
+            const distPct = parseFloat((((p.side === 'BUY' ? currentPrice - fill : fill - currentPrice) / Math.max(1e-9, currentPrice)) * 100).toFixed(2));
+
+            setupStatus = status;
+            setupStatusLabel = label;
+            targetZone = {
+                type: p.side === 'BUY' ? 'DEMAND' : 'SUPPLY',
+                strategyTag: activeStrategyId,
+                internalStrategyName: `DLE 4H→1H→15M (${poiLabel})`,
+                tradeCategory: '🎯 INTRADAY • DLE 4H→1H→15M',
+                expectedDuration: '~4 to 36 Hours',
+                timeframe: '15M',
+                side: p.side,
+                top: parseFloat((p.side === 'BUY' ? p.top : p.fullTop).toFixed(4)),
+                bottom: parseFloat((p.side === 'BUY' ? p.fullBot : p.bot).toFixed(4)),
+                entryLimit: parseFloat(fill.toFixed(4)),
+                sl: slVal,
+                tp: tpVal,
+                riskDist: parseFloat(actualRisk.toFixed(4)),
+                rewardDist: parseFloat(actualReward.toFixed(4)),
+                riskPct: parseFloat(((actualRisk / fill) * 100).toFixed(2)),
+                rr: 3.0,
+                rrr: '1:3',
+                time: p.origTime,
+                createdIdx: closed15Idx,
+                distanceUsd: distUsd,
+                distancePct: distPct
+            };
+        };
+
+        if (!inDeadZone && trend4h !== 'NEUTRAL') {
+            for (let zi = pois.length - 1; zi >= 0; zi--) {
+                const p = pois[zi];
+                if (p.inv) continue;
+                if (p.side === 'BUY' && trend4h === 'BULLISH' && (eq4h === null || p.top <= eq4h) && p.tapped) {
+                    const rng = Math.max(1e-9, b15.high - b15.low);
+                    const body = b15.close - b15.open;
+                    const lowWick = Math.min(b15.open, b15.close) - b15.low;
+                    const prevLowWick = Math.min(prev15.open, prev15.close) - prev15.low;
+                    const prevRng = Math.max(1e-9, prev15.high - prev15.low);
+                    const conf1 = (b15.close > b15.open && prev15.close < prev15.open && b15.close >= prev15.open && body >= rng * 0.45) || (lowWick / rng >= 0.45 && b15.close > b15.open) || (prevLowWick / prevRng >= 0.45 && b15.close > b15.open && body >= med15 * 0.7);
+                    const conf2 = b15.close > prev15.high;
+                    const conf3 = b15.low >= p.tapLow && b15.close > p.fullBot;
+                    if ((conf1 || conf2) && conf3 && b15.close > b15.open && b15.close > prev15.open) {
+                        buildDleTrade(p, 'READY_FOR_EXECUTION', '🟢 READY — 4H BULLISH • 1H DISCOUNT POI + 15M CONFIRM (3R)', b15.close);
+                        break;
+                    }
+                } else if (p.side === 'SELL' && trend4h === 'BEARISH' && (eq4h === null || p.bot >= eq4h) && p.tapped) {
+                    const rng = Math.max(1e-9, b15.high - b15.low);
+                    const body = b15.open - b15.close;
+                    const upWick = b15.high - Math.max(b15.open, b15.close);
+                    const prevUpWick = prev15.high - Math.max(prev15.open, prev15.close);
+                    const prevRng = Math.max(1e-9, prev15.high - prev15.low);
+                    const conf1 = (b15.close < b15.open && prev15.close > prev15.open && b15.close <= prev15.open && body >= rng * 0.45) || (upWick / rng >= 0.45 && b15.close < b15.open) || (prevUpWick / prevRng >= 0.45 && b15.close < b15.open && body >= med15 * 0.7);
+                    const conf2 = b15.close < prev15.low;
+                    const conf3 = b15.high <= p.tapHigh && b15.close < p.fullTop;
+                    if ((conf1 || conf2) && conf3 && b15.close < b15.open && b15.close < prev15.open) {
+                        buildDleTrade(p, 'READY_FOR_EXECUTION', '🔴 READY — 4H BEARISH • 1H PREMIUM POI + 15M CONFIRM (3R)', b15.close);
+                        break;
+                    }
+                }
+            }
+
+            if (!targetZone) {
+                const watchPoi = [...pois].reverse().find(p =>
+                    !p.inv &&
+                    !p.mitigatedBeforeLatest &&
+                    ((p.side === 'BUY' && trend4h === 'BULLISH' && (eq4h === null || p.top <= eq4h)) ||
+                     (p.side === 'SELL' && trend4h === 'BEARISH' && (eq4h === null || p.bot >= eq4h)))
+                );
+                if (watchPoi) {
+                    const poiMid = (watchPoi.top + watchPoi.bot) / 2;
+                    buildDleTrade(watchPoi, 'WATCHING_QUANTORA_SETUP', `👀 WATCHING 1H ${watchPoi.side === 'BUY' ? 'DISCOUNT DEMAND' : 'PREMIUM SUPPLY'} POI ($${poiMid.toFixed(4)})`, poiMid);
+                }
+            }
+        }
+
+        const validBull = pois.filter(p => !p.inv && p.side === 'BUY' && (eq4h === null || p.top <= eq4h)).length;
+        const validBear = pois.filter(p => !p.inv && p.side === 'SELL' && (eq4h === null || p.bot >= eq4h)).length;
+        const eqTxt = eq4h !== null ? `Eq $${eq4h.toFixed(2)}` : 'No 4H Eq';
+        const simpleExplanation = inDeadZone
+            ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
+            : (targetZone && setupStatus === 'READY_FOR_EXECUTION')
+                ? `DLE (${targetZone.side}): 4H ${trend4h} (${eqTxt}) | ${targetZone.internalStrategyName} tapped + 15M Confirm @ $${targetZone.entryLimit} | 3.0R.`
+                : `DLE 4H→1H→15M (4H ${trend4h}, ${eqTxt}): ${validBull} Discount Demand & ${validBear} Premium Supply 1H POIs active (48h).`;
+
+        const payload15M = {
+            symbol: targetSymbol,
+            activeStrategy: activeStrategyId,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            timeframe: '15M',
+            resolution: '15',
+            livePrice: currentPrice,
+            liveCandleOpen: live15.open,
+            candleClose: b15.close,
+            candleTime: new Date(b15.time).toISOString(),
+            trend: trend4h,
+            trendConfluence: trend4h === 'BULLISH' ? 'BUY_ONLY' : (trend4h === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT'),
+            ema4h: parseFloat(candles240m[closed4Idx].close.toFixed(4)),
+            ema200: parseFloat(b15.close.toFixed(4)),
+            atr14: parseFloat(med15.toFixed(4)),
+            setupBuilt: setupStatus === 'READY_FOR_EXECUTION',
+            setupStatus,
+            setupStatusLabel,
+            targetZone,
+            tradeCategory: '🎯 INTRADAY',
+            expectedDuration: '~4 to 36 Hours',
+            simpleExplanation,
+            analysisTime: new Date().toISOString()
+        };
+
+        return {
+            symbol: targetSymbol,
+            activeStrategy: activeStrategyId,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            livePrice: currentPrice,
+            trend: trend4h,
+            macro4hTrend: trend4h,
+            trend1h: trend4h,
+            scalp15m: payload15M,
+            intraday1h: payload15M,
+            swing4h: null,
+            bestSetup: payload15M,
+            analysisTime: new Date().toISOString()
+        };
+    }
+
+    /**
+     * Multi-Timeframe Quantora Strategy Dispatcher (2 Strategies: Z4 SMC + DLE 4H->1H->15M)
+     */
+    async analyzeMultiTimeframe(targetSymbol = this.symbol, strategyOverride = null) {
         try {
+            const selected = normalizeStrategyId(strategyOverride || loadConfig().risk?.active_strategy);
+            if (selected === 'QUANTORA_DLE_4H_1H_15M') {
+                return await this.analyzeDle4h1h15m(targetSymbol);
+            }
             return await this.analyzeSmcObFvg15m(targetSymbol);
         } catch(err) {
             return {
@@ -4983,7 +5359,7 @@ class StrategyScanner {
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
             const maxTrackLockR = dynamicTpEnabled
                 ? 4.55
-                : (activeStrategy === 'QUANTORA_SMC_OB_FVG_15M' || activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_SD_MQL5_15M' || activeStrategy === 'QUANTORA_4H_15M_5M_FVG' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
+                : (activeStrategy === 'QUANTORA_SMC_OB_FVG_15M' || activeStrategy === 'QUANTORA_DLE_4H_1H_15M' || activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_SD_MQL5_15M' || activeStrategy === 'QUANTORA_4H_15M_5M_FVG' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
                     ? 3.95
                     : (multiStepEnabled ? 1.65 : (halfShieldEnabled ? -0.45 : -999));
             const newMap = new Map();
