@@ -40,12 +40,8 @@ let runtimeDeltaOverride = null; // Synced Admin API credentials persisted in Po
 let runtimeTrader2Override = null; // Synced Trader #2 API credentials persisted in Postgres across Render restarts
 let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persisted in Postgres across Render restarts
 
-function normalizeStrategyId(raw) {
-    const clean = String(raw || '').trim().toUpperCase();
-    if (clean === 'QUANTORA_MATH_1H_15M' || clean === 'MATH_1H_15M_C13') {
-        return 'QUANTORA_MATH_1H_15M';
-    }
-    return 'QUANTORA_4H_15M_5M_FVG';
+function normalizeStrategyId(_raw) {
+    return 'QUANTORA_SMC_OB_FVG_15M';
 }
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
@@ -88,7 +84,7 @@ function loadConfig() {
         risk: {
             max_daily_trades: 'unlimited',
             default_rrr: 2,
-            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'QUANTORA_4H_15M_5M_FVG'),
+            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'QUANTORA_SMC_OB_FVG_15M'),
             capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 2.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
             half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',

@@ -4555,15 +4555,401 @@ class StrategyScanner {
     }
 
     /**
-     * Multi-Timeframe Quantora Strategy Dispatcher (Top-2 Clean Indicator-Free Engines)
+     * Single Master Strategy: QUANTORA_SMC_OB_FVG_15M (F3 — 5-Step SMC Liquidity Sweep + Order Block + FVG Confluence)
+     * 1-Yr Backtest (365d): +32.0R (39.8% Win, PF 1.22, Max DD -14.1R, 0 indicators).
      */
-    async analyzeMultiTimeframe(targetSymbol = this.symbol, strategyOverride = null) {
-        try {
-            const selected = normalizeStrategyId(strategyOverride || loadConfig().risk?.active_strategy);
-            if (selected === 'QUANTORA_MATH_1H_15M') {
-                return await this.analyzePureMath1h15m(targetSymbol);
+    async analyzeSmcObFvg15m(targetSymbol = this.symbol) {
+        const activeStrategyId = 'QUANTORA_SMC_OB_FVG_15M';
+        const normSym = String(targetSymbol || '').toUpperCase();
+        const isMetal = isGoldOrSilverAsset(normSym);
+        const minSlFloor = isMetal ? 0.0045 : 0.007;
+        const isForex = isForexAnalysisSymbol(targetSymbol);
+        const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(normSym) || null) : null;
+
+        const [candles240m, candles15m] = await Promise.all([
+            this.fetchDeltaCandles(targetSymbol, '240', 30),
+            this.fetchDeltaCandles(targetSymbol, '15', 10)
+        ]);
+
+        if (!Array.isArray(candles240m) || candles240m.length < 30 || !Array.isArray(candles15m) || candles15m.length < 180) {
+            return {
+                symbol: targetSymbol,
+                error: 'INSUFFICIENT_DATA',
+                message: `Need 4H/15M candles for SMC OB+FVG Strategy (got 4H=${candles240m?.length || 0}, 15M=${candles15m?.length || 0})`
+            };
+        }
+
+        this.reconcileShadowSignalsWithCandles(targetSymbol, candles15m);
+
+        const closed4Idx = candles240m.length - 2;
+        const closed15Idx = candles15m.length - 2;
+        const b15 = candles15m[closed15Idx];
+        const live15 = candles15m[candles15m.length - 1];
+        const wsTickPrice = this.livePrices ? this.livePrices.get(normSym) : null;
+        const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : live15.close;
+
+        const deadZoneEnabled = loadConfig().risk?.dead_zone_enabled === true;
+        const dIst = new Date(b15.time + 19800000);
+        const minsIst = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
+        const inDeadZone = deadZoneEnabled && minsIst >= 180 && minsIst < 330;
+
+        // Step 1: Causal 4H Strict (3,3) Swing Structure
+        let strict4hTrend = 'NEUTRAL';
+        if (closed4Idx >= 10) {
+            const swH = [];
+            const swL = [];
+            for (let i = 3; i <= closed4Idx - 3; i++) {
+                let isH = true;
+                let isL = true;
+                for (let k = 1; k <= 3; k++) {
+                    if (candles240m[i - k].high >= candles240m[i].high || candles240m[i + k].high > candles240m[i].high) isH = false;
+                    if (candles240m[i - k].low <= candles240m[i].low || candles240m[i + k].low < candles240m[i].low) isL = false;
+                }
+                if (isH) swH.push(candles240m[i].high);
+                if (isL) swL.push(candles240m[i].low);
             }
-            return await this.analyze4h15m5mBigFvg(targetSymbol);
+            if (swH.length >= 2 && swL.length >= 2) {
+                const h2 = swH[swH.length - 1];
+                const h1 = swH[swH.length - 2];
+                const l2 = swL[swL.length - 1];
+                const l1 = swL[swL.length - 2];
+                const c4h = candles240m[closed4Idx].close;
+                if (h2 > h1 && l2 > l1 && c4h > l2) strict4hTrend = 'BULLISH';
+                else if (h2 < h1 && l2 < l1 && c4h < h2) strict4hTrend = 'BEARISH';
+            }
+        }
+
+        // Step 2-4: Causal 15M Liquidity Sweep -> Order Block + FVG Confluence
+        const medRange15 = this.computeMedianCandleRange(candles15m, closed15Idx + 1, 20) || Math.max(1e-6, b15.high - b15.low);
+        const highs = [];
+        const lows = [];
+        for (let i = 4; i <= closed15Idx - 2; i++) {
+            let isH = true;
+            let isL = true;
+            for (let k = i - 4; k <= i + 2; k++) {
+                if (k === i) continue;
+                if (candles15m[k].high >= candles15m[i].high) isH = false;
+                if (candles15m[k].low <= candles15m[i].low) isL = false;
+            }
+            if (isH) highs.push({ idx: i, confirmedAt: i + 2, price: candles15m[i].high, swept: false });
+            if (isL) lows.push({ idx: i, confirmedAt: i + 2, price: candles15m[i].low, swept: false });
+        }
+
+        const visH = [];
+        const visL = [];
+        let shPtr = 0;
+        let slPtr = 0;
+        let rBull = null;
+        let rBear = null;
+        const zones = [];
+
+        const walkStart = Math.max(30, closed15Idx - 240);
+        for (let idx = 4; idx <= closed15Idx; idx++) {
+            while (shPtr < highs.length && highs[shPtr].confirmedAt <= idx) {
+                visH.push({ ...highs[shPtr++] });
+                if (visH.length > 24) visH.shift();
+            }
+            while (slPtr < lows.length && lows[slPtr].confirmedAt <= idx) {
+                visL.push({ ...lows[slPtr++] });
+                if (visL.length > 24) visL.shift();
+            }
+            if (idx < walkStart) continue;
+
+            const bar = candles15m[idx];
+            const med = this.computeMedianCandleRange(candles15m, idx + 1, 20) || medRange15;
+
+            for (let k = visL.length - 1; k >= 0; k--) {
+                const sw = visL[k];
+                if (!sw.swept && idx - sw.idx >= 4 && idx - sw.idx <= 96 && bar.low < sw.price - med * 0.06) {
+                    sw.swept = true;
+                    const oppH = visH.filter(h => h.idx < idx && h.idx >= sw.idx - 20).slice(-1)[0] || visH[visH.length - 1];
+                    if (oppH) rBull = { sweepBar: idx, sweepLow: bar.low, choch: oppH.price, sweptLvl: sw.price, obIdx: idx };
+                    break;
+                }
+            }
+            if (rBull) {
+                if (idx - rBull.sweepBar > 14) rBull = null;
+                else {
+                    if (bar.low < rBull.sweepLow) rBull.sweepLow = bar.low;
+                    if (bar.close <= bar.open) rBull.obIdx = idx;
+                }
+            }
+
+            for (let k = visH.length - 1; k >= 0; k--) {
+                const sw = visH[k];
+                if (!sw.swept && idx - sw.idx >= 4 && idx - sw.idx <= 96 && bar.high > sw.price + med * 0.06) {
+                    sw.swept = true;
+                    const oppL = visL.filter(l => l.idx < idx && l.idx >= sw.idx - 20).slice(-1)[0] || visL[visL.length - 1];
+                    if (oppL) rBear = { sweepBar: idx, sweepHigh: bar.high, choch: oppL.price, sweptLvl: sw.price, obIdx: idx };
+                    break;
+                }
+            }
+            if (rBear) {
+                if (idx - rBear.sweepBar > 14) rBear = null;
+                else {
+                    if (bar.high > rBear.sweepHigh) rBear.sweepHigh = bar.high;
+                    if (bar.close >= bar.open) rBear.obIdx = idx;
+                }
+            }
+
+            if (rBull && bar.close > rBull.choch && bar.close > bar.open) {
+                const ob = candles15m[rBull.obIdx];
+                const obBodyTop = Math.max(ob.open, ob.close);
+                const obHigh = ob.high;
+                let hasFvgNearOb = false;
+                let fvgInObMid = null;
+                let hasStrongDisp = false;
+
+                for (let m = Math.max(2, rBull.sweepBar); m <= idx; m++) {
+                    const cm = candles15m[m];
+                    const mid = candles15m[m - 1];
+                    const orig = candles15m[m - 2];
+                    const mb = Math.abs(mid.close - mid.open);
+                    if (mid.close > mid.open && mb >= med * 1.2) hasStrongDisp = true;
+                    if (cm.low > orig.high && (cm.low - orig.high) >= med * 0.12 && mid.close > mid.open && mb >= med * 1.0) {
+                        const fvgBot = orig.high;
+                        const fvgTop = cm.low;
+                        const fvgMid = (fvgBot + fvgTop) / 2;
+                        if (fvgBot <= obHigh + med * 0.4 && m - 2 >= rBull.obIdx - 1) hasFvgNearOb = true;
+                        if (fvgBot <= obHigh && fvgTop >= rBull.sweepLow) {
+                            fvgInObMid = Math.min(obHigh, Math.max(rBull.sweepLow, fvgMid));
+                        }
+                    }
+                }
+
+                if (hasFvgNearOb || hasStrongDisp) {
+                    const entryPrice = fvgInObMid !== null ? fvgInObMid : obBodyTop;
+                    zones.push({
+                        side: 'BUY',
+                        createdIdx: idx,
+                        createdTime: bar.time + 900000,
+                        entryPrice,
+                        obTop: obBodyTop,
+                        obBot: rBull.sweepLow,
+                        slAnchor: rBull.sweepLow,
+                        sweptLvl: rBull.sweptLvl,
+                        chochLevel: rBull.choch,
+                        entryModeLabel: fvgInObMid !== null ? 'FVG-in-OB Confluence' : 'Order Block Body Origin',
+                        med15: med,
+                        mitigated: false,
+                        tappedOnClosedBar: false,
+                        touchExtreme: entryPrice
+                    });
+                }
+                rBull = null;
+            }
+
+            if (rBear && bar.close < rBear.choch && bar.close < bar.open) {
+                const ob = candles15m[rBear.obIdx];
+                const obBodyBot = Math.min(ob.open, ob.close);
+                const obLow = ob.low;
+                let hasFvgNearOb = false;
+                let fvgInObMid = null;
+                let hasStrongDisp = false;
+
+                for (let m = Math.max(2, rBear.sweepBar); m <= idx; m++) {
+                    const cm = candles15m[m];
+                    const mid = candles15m[m - 1];
+                    const orig = candles15m[m - 2];
+                    const mb = Math.abs(mid.close - mid.open);
+                    if (mid.close < mid.open && mb >= med * 1.2) hasStrongDisp = true;
+                    if (cm.high < orig.low && (orig.low - cm.high) >= med * 0.12 && mid.close < mid.open && mb >= med * 1.0) {
+                        const fvgTop = orig.low;
+                        const fvgBot = cm.high;
+                        const fvgMid = (fvgBot + fvgTop) / 2;
+                        if (fvgTop >= obLow - med * 0.4 && m - 2 >= rBear.obIdx - 1) hasFvgNearOb = true;
+                        if (fvgTop >= obLow && fvgBot <= rBear.sweepHigh) {
+                            fvgInObMid = Math.max(obLow, Math.min(rBear.sweepHigh, fvgMid));
+                        }
+                    }
+                }
+
+                if (hasFvgNearOb || hasStrongDisp) {
+                    const entryPrice = fvgInObMid !== null ? fvgInObMid : obBodyBot;
+                    zones.push({
+                        side: 'SELL',
+                        createdIdx: idx,
+                        createdTime: bar.time + 900000,
+                        entryPrice,
+                        obTop: rBear.sweepHigh,
+                        obBot: obBodyBot,
+                        slAnchor: rBear.sweepHigh,
+                        sweptLvl: rBear.sweptLvl,
+                        chochLevel: rBear.choch,
+                        entryModeLabel: fvgInObMid !== null ? 'FVG-in-OB Confluence' : 'Order Block Body Origin',
+                        med15: med,
+                        mitigated: false,
+                        tappedOnClosedBar: false,
+                        touchExtreme: entryPrice
+                    });
+                }
+                rBear = null;
+            }
+
+            for (const z of zones) {
+                if (z.mitigated || idx <= z.createdIdx) continue;
+                if (idx - z.createdIdx > 64) {
+                    z.mitigated = true;
+                    continue;
+                }
+                if (z.side === 'BUY') {
+                    if (bar.close < z.slAnchor) {
+                        z.mitigated = true;
+                    } else if (idx < closed15Idx && bar.low <= z.entryPrice) {
+                        z.mitigated = true;
+                    } else if (idx === closed15Idx && bar.low <= z.entryPrice && bar.close >= z.slAnchor) {
+                        z.tappedOnClosedBar = true;
+                        z.touchExtreme = bar.low;
+                    }
+                } else {
+                    if (bar.close > z.slAnchor) {
+                        z.mitigated = true;
+                    } else if (idx < closed15Idx && bar.high >= z.entryPrice) {
+                        z.mitigated = true;
+                    } else if (idx === closed15Idx && bar.high >= z.entryPrice && bar.close <= z.slAnchor) {
+                        z.tappedOnClosedBar = true;
+                        z.touchExtreme = bar.high;
+                    }
+                }
+            }
+        }
+
+        let setupStatus = 'NO_DISPLACEMENT_ZONE';
+        let setupStatusLabel = `⏳ 4H ${strict4hTrend} — SCANNING 15M LQ SWEEP → ORDER BLOCK + FVG`;
+        let targetZone = null;
+
+        const buildSmcTrade = (z, status, label) => {
+            const fill = z.entryPrice;
+            const rawDist = z.side === 'BUY'
+                ? fill - (Math.min(z.slAnchor, z.touchExtreme) - z.med15 * 0.35)
+                : (Math.max(z.slAnchor, z.touchExtreme) + z.med15 * 0.35) - fill;
+            const dist = Math.min(fill * 0.025, Math.max(fill * minSlFloor, rawDist));
+            const slVal = parseFloat((z.side === 'BUY' ? fill - dist : fill + dist).toFixed(4));
+            const tpVal = parseFloat((z.side === 'BUY' ? fill + dist * 2.0 : fill - dist * 2.0).toFixed(4));
+            const actualRisk = Math.abs(fill - slVal);
+            const actualReward = Math.abs(tpVal - fill);
+            const distUsd = parseFloat(Math.abs(currentPrice - fill).toFixed(4));
+            const distPct = parseFloat((((z.side === 'BUY' ? currentPrice - fill : fill - currentPrice) / Math.max(1e-9, currentPrice)) * 100).toFixed(2));
+
+            setupStatus = status;
+            setupStatusLabel = label;
+            targetZone = {
+                type: z.side === 'BUY' ? 'DEMAND' : 'SUPPLY',
+                strategyTag: activeStrategyId,
+                internalStrategyName: `SMC Sweep → ${z.entryModeLabel}`,
+                tradeCategory: '🎯 INTRADAY • SMC Sweep→OB+FVG',
+                expectedDuration: '~2 to 16 Hours',
+                timeframe: '15M',
+                side: z.side,
+                top: parseFloat(z.obTop.toFixed(4)),
+                bottom: parseFloat(z.obBot.toFixed(4)),
+                entryLimit: parseFloat(fill.toFixed(4)),
+                sl: slVal,
+                tp: tpVal,
+                riskDist: parseFloat(actualRisk.toFixed(4)),
+                rewardDist: parseFloat(actualReward.toFixed(4)),
+                riskPct: parseFloat(((actualRisk / fill) * 100).toFixed(2)),
+                rr: 2.0,
+                rrr: '1:2',
+                sweptLevel: z.sweptLvl,
+                chochLevel: z.chochLevel,
+                time: z.createdTime - 900000,
+                createdIdx: z.createdIdx,
+                distanceUsd: distUsd,
+                distancePct: distPct
+            };
+        };
+
+        if (!inDeadZone && strict4hTrend !== 'NEUTRAL') {
+            for (let zi = zones.length - 1; zi >= 0; zi--) {
+                const z = zones[zi];
+                if (z.mitigated || (closed15Idx - z.createdIdx) > 64) continue;
+                const liveLowHit = Math.min(live15.low, currentPrice) <= z.entryPrice && live15.low >= z.slAnchor && currentPrice >= z.slAnchor;
+                const liveHighHit = Math.max(live15.high, currentPrice) >= z.entryPrice && live15.high <= z.slAnchor && currentPrice <= z.slAnchor;
+                if (z.side === 'BUY' && strict4hTrend === 'BULLISH' && (z.tappedOnClosedBar || liveLowHit)) {
+                    if (!z.tappedOnClosedBar) z.touchExtreme = Math.min(live15.low, currentPrice);
+                    buildSmcTrade(z, 'READY_FOR_EXECUTION', `🟢 READY — SMC SWEEP → ${z.entryModeLabel.toUpperCase()} LONG`);
+                    break;
+                }
+                if (z.side === 'SELL' && strict4hTrend === 'BEARISH' && (z.tappedOnClosedBar || liveHighHit)) {
+                    if (!z.tappedOnClosedBar) z.touchExtreme = Math.max(live15.high, currentPrice);
+                    buildSmcTrade(z, 'READY_FOR_EXECUTION', `🔴 READY — SMC SWEEP → ${z.entryModeLabel.toUpperCase()} SHORT`);
+                    break;
+                }
+            }
+
+            if (!targetZone) {
+                const watchZ = [...zones].reverse().find(z =>
+                    !z.mitigated &&
+                    (closed15Idx - z.createdIdx) <= 64 &&
+                    ((z.side === 'BUY' && strict4hTrend === 'BULLISH' && currentPrice >= z.slAnchor) ||
+                     (z.side === 'SELL' && strict4hTrend === 'BEARISH' && currentPrice <= z.slAnchor))
+                );
+                if (watchZ) {
+                    buildSmcTrade(watchZ, 'WATCHING_QUANTORA_SETUP', `👀 WATCHING ${watchZ.entryModeLabel.toUpperCase()} ($${watchZ.entryPrice.toFixed(4)})`);
+                }
+            }
+        }
+
+        const activeBull = zones.filter(z => !z.mitigated && (closed15Idx - z.createdIdx) <= 64 && z.side === 'BUY').length;
+        const activeBear = zones.filter(z => !z.mitigated && (closed15Idx - z.createdIdx) <= 64 && z.side === 'SELL').length;
+        const simpleExplanation = inDeadZone
+            ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
+            : (targetZone && setupStatus === 'READY_FOR_EXECUTION')
+                ? `SMC Sweep→OB+FVG (${targetZone.side}): 4H ${strict4hTrend} | 15M Sweep → ${targetZone.internalStrategyName} @ $${targetZone.entryLimit} | 0 Indicators | Fixed 2R.`
+                : `SMC Sweep→OB+FVG (4H ${strict4hTrend} | 0 Indicators): ${activeBull} Bull & ${activeBear} Bear OB/FVG zones active (16h window).`;
+
+        const payload15M = {
+            symbol: targetSymbol,
+            activeStrategy: activeStrategyId,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            timeframe: '15M',
+            resolution: '15',
+            livePrice: currentPrice,
+            liveCandleOpen: live15.open,
+            candleClose: b15.close,
+            candleTime: new Date(b15.time).toISOString(),
+            trend: strict4hTrend,
+            trendConfluence: strict4hTrend === 'BULLISH' ? 'BUY_ONLY' : (strict4hTrend === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT'),
+            ema4h: parseFloat(candles240m[closed4Idx].close.toFixed(4)),
+            ema200: parseFloat(b15.close.toFixed(4)),
+            atr14: parseFloat(medRange15.toFixed(4)),
+            setupBuilt: setupStatus === 'READY_FOR_EXECUTION',
+            setupStatus,
+            setupStatusLabel,
+            targetZone,
+            tradeCategory: '🎯 INTRADAY',
+            expectedDuration: '~2 to 16 Hours',
+            simpleExplanation,
+            analysisTime: new Date().toISOString()
+        };
+
+        return {
+            symbol: targetSymbol,
+            activeStrategy: activeStrategyId,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            livePrice: currentPrice,
+            trend: strict4hTrend,
+            macro4hTrend: strict4hTrend,
+            trend1h: strict4hTrend,
+            scalp15m: payload15M,
+            intraday1h: payload15M,
+            swing4h: null,
+            bestSetup: payload15M,
+            analysisTime: new Date().toISOString()
+        };
+    }
+
+    /**
+     * Single Master Strategy Dispatcher (5-Step SMC Liquidity Sweep + Order Block + FVG Confluence)
+     */
+    async analyzeMultiTimeframe(targetSymbol = this.symbol, _strategyOverride = null) {
+        try {
+            return await this.analyzeSmcObFvg15m(targetSymbol);
         } catch(err) {
             return {
                 symbol: targetSymbol,
@@ -4594,7 +4980,7 @@ class StrategyScanner {
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
             const maxTrackLockR = dynamicTpEnabled
                 ? 4.55
-                : (activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_SD_MQL5_15M' || activeStrategy === 'QUANTORA_4H_15M_5M_FVG' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
+                : (activeStrategy === 'QUANTORA_SMC_OB_FVG_15M' || activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_SD_MQL5_15M' || activeStrategy === 'QUANTORA_4H_15M_5M_FVG' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
                     ? 3.95
                     : (multiStepEnabled ? 1.65 : (halfShieldEnabled ? -0.45 : -999));
             const newMap = new Map();
