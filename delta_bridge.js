@@ -42,6 +42,12 @@ let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persis
 
 function normalizeStrategyId(raw) {
     const clean = String(raw || '').trim().toUpperCase();
+    if (clean === 'QUANTORA_PRO_52_DAILY2' || clean === 'PRO_52_DAILY2' || clean === 'PRO_O4' || clean === 'HIGH_WIN_DAILY2') {
+        return 'QUANTORA_PRO_52_DAILY2';
+    }
+    if (clean === 'QUANTORA_PRO_SNIPER_15M' || clean === 'PRO_SNIPER_15M' || clean === 'PRO_5') {
+        return 'QUANTORA_PRO_SNIPER_15M';
+    }
     if (clean === 'QUANTORA_DLE_4H_1H_15M' || clean === 'DLE_4H_1H_15M') {
         return 'QUANTORA_DLE_4H_1H_15M';
     }

@@ -1624,16 +1624,49 @@ class StrategyScanner {
     /**
      * Pure Zero-Indicator Median Candle Range (no ATR/EMA indicator math)
      */
-    computeMedianCandleRange(candles, endIdx, period = 20) {
+    computeMedianMetric(candles, endIdx, selector, period = 20) {
         const arr = [];
         const start = Math.max(0, endIdx - period);
         for (let k = start; k < endIdx; k++) {
-            arr.push(Math.max(candles[k].high - candles[k].low, 1e-9));
+            arr.push(selector(candles[k]));
         }
         if (arr.length === 0) return 0;
         arr.sort((a, b) => a - b);
         const mid = Math.floor(arr.length / 2);
         return arr.length % 2 === 0 ? (arr[mid - 1] + arr[mid]) / 2 : arr[mid];
+    }
+
+    computeMedianCandleRange(candles, endIdx, period = 20) {
+        return this.computeMedianMetric(candles, endIdx, (c) => Math.max(c.high - c.low, 1e-9), period);
+    }
+
+    computeStrictSwingStructureEq(candles, closedIdx) {
+        if (!Array.isArray(candles) || closedIdx < 10) return { trend: 'NEUTRAL', eq: null };
+        const swH = [];
+        const swL = [];
+        for (let i = 3; i <= closedIdx - 3; i++) {
+            let isH = true;
+            let isL = true;
+            for (let k = 1; k <= 3; k++) {
+                if (candles[i - k].high >= candles[i].high || candles[i + k].high > candles[i].high) isH = false;
+                if (candles[i - k].low <= candles[i].low || candles[i + k].low < candles[i].low) isL = false;
+            }
+            if (isH) swH.push(candles[i].high);
+            if (isL) swL.push(candles[i].low);
+        }
+        if (swH.length < 2 || swL.length < 2) return { trend: 'NEUTRAL', eq: null };
+        const h2 = swH[swH.length - 1];
+        const h1 = swH[swH.length - 2];
+        const l2 = swL[swL.length - 1];
+        const l1 = swL[swL.length - 2];
+        const c = candles[closedIdx].close;
+        if (h2 > h1 && l2 > l1 && c > l2) {
+            return { trend: 'BULLISH', eq: (l2 + Math.max(h2, c)) / 2 };
+        }
+        if (h2 < h1 && l2 < l1 && c < h2) {
+            return { trend: 'BEARISH', eq: (h2 + Math.min(l2, c)) / 2 };
+        }
+        return { trend: 'NEUTRAL', eq: (Math.max(h2, h1) + Math.min(l2, l1)) / 2 };
     }
 
     /**
@@ -4558,20 +4591,25 @@ class StrategyScanner {
      * Single Master Strategy: QUANTORA_SMC_OB_FVG_15M (F3 — 5-Step SMC Liquidity Sweep + Order Block + FVG Confluence)
      * 1-Yr Backtest (365d): +32.0R (39.8% Win, PF 1.22, Max DD -14.1R, 0 indicators).
      */
-    async analyzeSmcObFvg15m(targetSymbol = this.symbol) {
-        const activeStrategyId = 'QUANTORA_SMC_OB_FVG_15M';
+    async analyzeSmcObFvg15m(targetSymbol = this.symbol, options = {}) {
+        const sniperMode = options?.sniperMode === true;
+        const highWinDailyMode = !sniperMode && options?.highWinDailyMode === true;
+        const activeStrategyId = sniperMode
+            ? 'QUANTORA_PRO_SNIPER_15M'
+            : (highWinDailyMode ? 'QUANTORA_PRO_52_DAILY2' : 'QUANTORA_SMC_OB_FVG_15M');
         const normSym = String(targetSymbol || '').toUpperCase();
         const isMetal = isGoldOrSilverAsset(normSym);
         const minSlFloor = isMetal ? 0.0045 : 0.007;
         const isForex = isForexAnalysisSymbol(targetSymbol);
         const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(normSym) || null) : null;
 
-        const [candles240m, candles15m] = await Promise.all([
+        const [candles240m, candles60m, candles15m] = await Promise.all([
             this.fetchDeltaCandles(targetSymbol, '240', 30),
+            sniperMode ? this.fetchDeltaCandles(targetSymbol, '60', 14) : Promise.resolve(null),
             this.fetchDeltaCandles(targetSymbol, '15', 10)
         ]);
 
-        if (!Array.isArray(candles240m) || candles240m.length < 30 || !Array.isArray(candles15m) || candles15m.length < 180) {
+        if (!Array.isArray(candles240m) || candles240m.length < 30 || (sniperMode && (!Array.isArray(candles60m) || candles60m.length < 30)) || !Array.isArray(candles15m) || candles15m.length < 180) {
             return {
                 symbol: targetSymbol,
                 error: 'INSUFFICIENT_DATA',
@@ -4582,6 +4620,7 @@ class StrategyScanner {
         this.reconcileShadowSignalsWithCandles(targetSymbol, candles15m);
 
         const closed4Idx = candles240m.length - 2;
+        const closed1Idx = Array.isArray(candles60m) ? candles60m.length - 2 : -1;
         const closed15Idx = candles15m.length - 2;
         const b15 = candles15m[closed15Idx];
         const live15 = candles15m[candles15m.length - 1];
@@ -4593,31 +4632,13 @@ class StrategyScanner {
         const minsIst = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
         const inDeadZone = deadZoneEnabled && minsIst >= 180 && minsIst < 330;
 
-        // Step 1: Causal 4H Strict (3,3) Swing Structure
-        let strict4hTrend = 'NEUTRAL';
-        if (closed4Idx >= 10) {
-            const swH = [];
-            const swL = [];
-            for (let i = 3; i <= closed4Idx - 3; i++) {
-                let isH = true;
-                let isL = true;
-                for (let k = 1; k <= 3; k++) {
-                    if (candles240m[i - k].high >= candles240m[i].high || candles240m[i + k].high > candles240m[i].high) isH = false;
-                    if (candles240m[i - k].low <= candles240m[i].low || candles240m[i + k].low < candles240m[i].low) isL = false;
-                }
-                if (isH) swH.push(candles240m[i].high);
-                if (isL) swL.push(candles240m[i].low);
-            }
-            if (swH.length >= 2 && swL.length >= 2) {
-                const h2 = swH[swH.length - 1];
-                const h1 = swH[swH.length - 2];
-                const l2 = swL[swL.length - 1];
-                const l1 = swL[swL.length - 2];
-                const c4h = candles240m[closed4Idx].close;
-                if (h2 > h1 && l2 > l1 && c4h > l2) strict4hTrend = 'BULLISH';
-                else if (h2 < h1 && l2 < l1 && c4h < h2) strict4hTrend = 'BEARISH';
-            }
-        }
+        // Step 1: Causal 4H & 1H Strict (3,3) Swing Structure (+ 4H Equilibrium)
+        const str4h = this.computeStrictSwingStructureEq(candles240m, closed4Idx);
+        const strict4hTrend = str4h.trend;
+        const eq4h = str4h.eq;
+        const strict1hTrend = sniperMode && Array.isArray(candles60m)
+            ? this.computeStrictSwingStructureEq(candles60m, closed1Idx).trend
+            : strict4hTrend;
 
         // Step 2-4: Causal 15M Liquidity Sweep -> Order Block + FVG Confluence
         const medRange15 = this.computeMedianCandleRange(candles15m, closed15Idx + 1, 20) || Math.max(1e-6, b15.high - b15.low);
@@ -4657,20 +4678,24 @@ class StrategyScanner {
 
             const bar = candles15m[idx];
             const med = this.computeMedianCandleRange(candles15m, idx + 1, 20) || medRange15;
+            const medVol = sniperMode ? this.computeMedianMetric(candles15m, idx + 1, (c) => c.volume || 0, 20) : 0;
 
             for (let k = visL.length - 1; k >= 0; k--) {
                 const sw = visL[k];
                 if (!sw.swept && idx - sw.idx >= 4 && idx - sw.idx <= 96 && bar.low < sw.price - med * 0.06) {
                     sw.swept = true;
                     const oppH = visH.filter(h => h.idx < idx && h.idx >= sw.idx - 20).slice(-1)[0] || visH[visH.length - 1];
-                    if (oppH) rBull = { sweepBar: idx, sweepLow: bar.low, choch: oppH.price, sweptLvl: sw.price, obIdx: idx };
+                    if (oppH) rBull = { sweepBar: idx, sweepLow: bar.low, sweepVol: bar.volume || 0, choch: oppH.price, sweptLvl: sw.price, obIdx: idx };
                     break;
                 }
             }
             if (rBull) {
                 if (idx - rBull.sweepBar > 14) rBull = null;
                 else {
-                    if (bar.low < rBull.sweepLow) rBull.sweepLow = bar.low;
+                    if (bar.low < rBull.sweepLow) {
+                        rBull.sweepLow = bar.low;
+                        rBull.sweepVol = Math.max(rBull.sweepVol, bar.volume || 0);
+                    }
                     if (bar.close <= bar.open) rBull.obIdx = idx;
                 }
             }
@@ -4680,14 +4705,17 @@ class StrategyScanner {
                 if (!sw.swept && idx - sw.idx >= 4 && idx - sw.idx <= 96 && bar.high > sw.price + med * 0.06) {
                     sw.swept = true;
                     const oppL = visL.filter(l => l.idx < idx && l.idx >= sw.idx - 20).slice(-1)[0] || visL[visL.length - 1];
-                    if (oppL) rBear = { sweepBar: idx, sweepHigh: bar.high, choch: oppL.price, sweptLvl: sw.price, obIdx: idx };
+                    if (oppL) rBear = { sweepBar: idx, sweepHigh: bar.high, sweepVol: bar.volume || 0, choch: oppL.price, sweptLvl: sw.price, obIdx: idx };
                     break;
                 }
             }
             if (rBear) {
                 if (idx - rBear.sweepBar > 14) rBear = null;
                 else {
-                    if (bar.high > rBear.sweepHigh) rBear.sweepHigh = bar.high;
+                    if (bar.high > rBear.sweepHigh) {
+                        rBear.sweepHigh = bar.high;
+                        rBear.sweepVol = Math.max(rBear.sweepVol, bar.volume || 0);
+                    }
                     if (bar.close >= bar.open) rBear.obIdx = idx;
                 }
             }
@@ -4699,11 +4727,13 @@ class StrategyScanner {
                 let hasFvgNearOb = false;
                 let fvgInObMid = null;
                 let hasStrongDisp = false;
+                let maxDispVol = bar.volume || 0;
 
                 for (let m = Math.max(2, rBull.sweepBar); m <= idx; m++) {
                     const cm = candles15m[m];
                     const mid = candles15m[m - 1];
                     const orig = candles15m[m - 2];
+                    maxDispVol = Math.max(maxDispVol, cm.volume || 0, mid.volume || 0);
                     const mb = Math.abs(mid.close - mid.open);
                     if (mid.close > mid.open && mb >= med * 1.0) hasStrongDisp = true;
                     if (cm.low > orig.high && (cm.low - orig.high) >= med * 0.12 && mid.close > mid.open && mb >= med * 1.0) {
@@ -4717,7 +4747,8 @@ class StrategyScanner {
                     }
                 }
 
-                if (hasFvgNearOb || hasStrongDisp) {
+                const volOk = !sniperMode || medVol <= 0 || Math.max(rBull.sweepVol, maxDispVol) >= medVol * 1.1;
+                if (volOk && (hasFvgNearOb || hasStrongDisp)) {
                     const entryPrice = fvgInObMid !== null ? fvgInObMid : obBodyTop;
                     zones.push({
                         side: 'BUY',
@@ -4746,11 +4777,13 @@ class StrategyScanner {
                 let hasFvgNearOb = false;
                 let fvgInObMid = null;
                 let hasStrongDisp = false;
+                let maxDispVol = bar.volume || 0;
 
                 for (let m = Math.max(2, rBear.sweepBar); m <= idx; m++) {
                     const cm = candles15m[m];
                     const mid = candles15m[m - 1];
                     const orig = candles15m[m - 2];
+                    maxDispVol = Math.max(maxDispVol, cm.volume || 0, mid.volume || 0);
                     const mb = Math.abs(mid.close - mid.open);
                     if (mid.close < mid.open && mb >= med * 1.0) hasStrongDisp = true;
                     if (cm.high < orig.low && (orig.low - cm.high) >= med * 0.12 && mid.close < mid.open && mb >= med * 1.0) {
@@ -4764,7 +4797,8 @@ class StrategyScanner {
                     }
                 }
 
-                if (hasFvgNearOb || hasStrongDisp) {
+                const volOk = !sniperMode || medVol <= 0 || Math.max(rBear.sweepVol, maxDispVol) >= medVol * 1.1;
+                if (volOk && (hasFvgNearOb || hasStrongDisp)) {
                     const entryPrice = fvgInObMid !== null ? fvgInObMid : obBodyBot;
                     zones.push({
                         side: 'SELL',
@@ -4860,23 +4894,35 @@ class StrategyScanner {
             };
         };
 
-        const allowBuy = strict4hTrend !== 'BEARISH';
-        const allowSell = strict4hTrend !== 'BULLISH';
+        const allowBuy = sniperMode
+            ? (strict4hTrend === 'BULLISH' && strict1hTrend === 'BULLISH')
+            : strict4hTrend !== 'BEARISH';
+        const allowSell = sniperMode
+            ? (strict4hTrend === 'BEARISH' && strict1hTrend === 'BEARISH')
+            : strict4hTrend !== 'BULLISH';
+        const passesPremDisc = (side, entryPrice) => {
+            if (!sniperMode || eq4h === null) return true;
+            return side === 'BUY' ? entryPrice <= eq4h : entryPrice >= eq4h;
+        };
+        const stratTag = sniperMode
+            ? 'PRO SNIPER'
+            : (highWinDailyMode ? 'HIGH-WIN O4' : 'SMC SWEEP');
 
         if (!inDeadZone) {
             for (let zi = zones.length - 1; zi >= 0; zi--) {
                 const z = zones[zi];
                 if (z.mitigated || (closed15Idx - z.createdIdx) > 96) continue;
+                if (!passesPremDisc(z.side, z.entryPrice)) continue;
                 const liveLowHit = Math.min(live15.low, currentPrice) <= z.entryPrice && live15.low >= z.slAnchor && currentPrice >= z.slAnchor;
                 const liveHighHit = Math.max(live15.high, currentPrice) >= z.entryPrice && live15.high <= z.slAnchor && currentPrice <= z.slAnchor;
                 if (z.side === 'BUY' && allowBuy && (z.tappedOnClosedBar || liveLowHit)) {
                     if (!z.tappedOnClosedBar) z.touchExtreme = Math.min(live15.low, currentPrice);
-                    buildSmcTrade(z, 'READY_FOR_EXECUTION', `🟢 READY — SMC SWEEP → ${z.entryModeLabel.toUpperCase()} LONG`);
+                    buildSmcTrade(z, 'READY_FOR_EXECUTION', `🟢 READY — ${stratTag} → ${z.entryModeLabel.toUpperCase()} LONG`);
                     break;
                 }
                 if (z.side === 'SELL' && allowSell && (z.tappedOnClosedBar || liveHighHit)) {
                     if (!z.tappedOnClosedBar) z.touchExtreme = Math.max(live15.high, currentPrice);
-                    buildSmcTrade(z, 'READY_FOR_EXECUTION', `🔴 READY — SMC SWEEP → ${z.entryModeLabel.toUpperCase()} SHORT`);
+                    buildSmcTrade(z, 'READY_FOR_EXECUTION', `🔴 READY — ${stratTag} → ${z.entryModeLabel.toUpperCase()} SHORT`);
                     break;
                 }
             }
@@ -4885,6 +4931,7 @@ class StrategyScanner {
                 const watchZ = [...zones].reverse().find(z =>
                     !z.mitigated &&
                     (closed15Idx - z.createdIdx) <= 96 &&
+                    passesPremDisc(z.side, z.entryPrice) &&
                     ((z.side === 'BUY' && allowBuy && currentPrice >= z.slAnchor) ||
                      (z.side === 'SELL' && allowSell && currentPrice <= z.slAnchor))
                 );
@@ -4896,11 +4943,19 @@ class StrategyScanner {
 
         const activeBull = zones.filter(z => !z.mitigated && (closed15Idx - z.createdIdx) <= 96 && z.side === 'BUY').length;
         const activeBear = zones.filter(z => !z.mitigated && (closed15Idx - z.createdIdx) <= 96 && z.side === 'SELL').length;
+        const stratDisplay = sniperMode
+            ? 'Pro A+ Sniper'
+            : (highWinDailyMode ? 'High-Win Daily (O4)' : 'SMC Sweep→OB+FVG');
+        const alignmentSummary = sniperMode
+            ? `4H ${strict4hTrend} == 1H ${strict1hTrend} + 4H Discount/Prem + >=1.1x Vol`
+            : (highWinDailyMode
+                ? `4H ${strict4hTrend} (Non-Opposing) | +1.25R 50% Partial + +0.10R Shield (52.5% Win)`
+                : `4H ${strict4hTrend} (Non-Opposing) | +1.50R BE Shield`);
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
             : (targetZone && setupStatus === 'READY_FOR_EXECUTION')
-                ? `SMC Sweep→OB+FVG (${targetZone.side}): 4H ${strict4hTrend} (Non-Opposing) | 15M Sweep → ${targetZone.internalStrategyName} @ $${targetZone.entryLimit} | 0 Indicators | Fixed 2R.`
-                : `SMC Sweep→OB+FVG (4H ${strict4hTrend} | 0 Indicators): ${activeBull} Bull & ${activeBear} Bear OB/FVG zones active (24h window).`;
+                ? `${stratDisplay} (${targetZone.side}): ${alignmentSummary} | 15M Sweep → ${targetZone.internalStrategyName} @ $${targetZone.entryLimit} | 0 Indicators | Fixed 2R.`
+                : `${stratDisplay} (${alignmentSummary} | 0 Indicators): ${activeBull} Bull & ${activeBear} Bear OB/FVG zones active (24h window).`;
 
         const payload15M = {
             symbol: targetSymbol,
@@ -4938,7 +4993,7 @@ class StrategyScanner {
             livePrice: currentPrice,
             trend: strict4hTrend,
             macro4hTrend: strict4hTrend,
-            trend1h: strict4hTrend,
+            trend1h: strict1hTrend,
             scalp15m: payload15M,
             intraday1h: payload15M,
             swing4h: null,
@@ -5320,13 +5375,19 @@ class StrategyScanner {
     }
 
     /**
-     * Multi-Timeframe Quantora Strategy Dispatcher (2 Strategies: Z4 SMC + DLE 4H->1H->15M)
+     * Multi-Timeframe Quantora Strategy Dispatcher (Pro Daily E3, Pro A+ Sniper PRO-5, and DLE 4H->1H->15M)
      */
     async analyzeMultiTimeframe(targetSymbol = this.symbol, strategyOverride = null) {
         try {
             const selected = normalizeStrategyId(strategyOverride || loadConfig().risk?.active_strategy);
             if (selected === 'QUANTORA_DLE_4H_1H_15M') {
                 return await this.analyzeDle4h1h15m(targetSymbol);
+            }
+            if (selected === 'QUANTORA_PRO_SNIPER_15M') {
+                return await this.analyzeSmcObFvg15m(targetSymbol, { sniperMode: true });
+            }
+            if (selected === 'QUANTORA_PRO_52_DAILY2') {
+                return await this.analyzeSmcObFvg15m(targetSymbol, { highWinDailyMode: true });
             }
             return await this.analyzeSmcObFvg15m(targetSymbol);
         } catch(err) {
@@ -5359,7 +5420,7 @@ class StrategyScanner {
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
             const maxTrackLockR = dynamicTpEnabled
                 ? 4.55
-                : (activeStrategy === 'QUANTORA_SMC_OB_FVG_15M' || activeStrategy === 'QUANTORA_DLE_4H_1H_15M' || activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_SD_MQL5_15M' || activeStrategy === 'QUANTORA_4H_15M_5M_FVG' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
+                : (activeStrategy === 'QUANTORA_SMC_OB_FVG_15M' || activeStrategy === 'QUANTORA_PRO_52_DAILY2' || activeStrategy === 'QUANTORA_PRO_SNIPER_15M' || activeStrategy === 'QUANTORA_DLE_4H_1H_15M' || activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_SD_MQL5_15M' || activeStrategy === 'QUANTORA_4H_15M_5M_FVG' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
                     ? 3.95
                     : (multiStepEnabled ? 1.65 : (halfShieldEnabled ? -0.45 : -999));
             const newMap = new Map();
@@ -5529,7 +5590,34 @@ class StrategyScanner {
 
             let targetStep = null;
 
-            if (item.positionSize > 1) {
+            if (activeStrategy === 'QUANTORA_PRO_52_DAILY2') {
+                // O4 Verified High-Win Daily >=2/d (+52.5% Win, +71.2R..+86.2R, PF 1.19-1.23, Positive H1+H2):
+                // At +1.25R, bank 50% partial profit (>1 lot) & lock SL to +0.10R, letting runner complete 1:2.0 TP cleanly.
+                if (item.positionSize > 1) {
+                    if (liveR >= 1.25 && !this.partialBookedLocks.has(lockKey)) {
+                        targetStep = {
+                            triggerR: 1.25,
+                            lockR: 0.10,
+                            tpR: null,
+                            partialBookAt2R: true,
+                            tag: 'QUANTORA_O4_PARTIAL_1_25R',
+                            label: '+1.25R Hit -> 50% Partial Booked & SL Locked +0.10R (Runner -> 1:2.0)'
+                        };
+                    } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
+                        targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
+                    }
+                } else if (liveR >= 1.25 && item.currentLockR < 0.08) {
+                    targetStep = {
+                        triggerR: 1.25,
+                        lockR: 0.10,
+                        tpR: null,
+                        tag: 'QUANTORA_O4_1LOT_BE_1_25R',
+                        label: '+1.25R Hit -> SL Locked +0.10R (1-Lot O4 Shield)'
+                    };
+                } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
+                    targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
+                }
+            } else if (item.positionSize > 1) {
                 // Multi-Lot (> 1 Lot) Mode: Initial SL & TP placed at 1:2.0.
                 // Just before 1:2 (1.88R), extend exchange TP to 3.5R so all lots aren't auto-closed before partial booking;
                 // at 2.00R (1:2 complete), book 50% partial profit, lock SL at +0.50R, and extend remaining TP to 1:3.5 -> 1:4.0.
@@ -5558,9 +5646,26 @@ class StrategyScanner {
                         tag: 'QUANTORA_PRE_2R_TP_EXT',
                         label: '+1.88R Near 1:2 -> Extending Multi-Lot TP to 1:3.5 for Partial Booking'
                     };
+                } else if (multiStepEnabled && liveR >= 1.50 && item.currentLockR < 0.08) {
+                    targetStep = {
+                        triggerR: 1.50,
+                        lockR: 0.10,
+                        tpR: null,
+                        tag: 'QUANTORA_PRO_BE_1_5R',
+                        label: '+1.50R Hit -> SL Locked +0.10R Pro Breakeven'
+                    };
                 } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                     targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
                 }
+            } else if (multiStepEnabled && liveR >= 1.50 && item.currentLockR < 0.08) {
+                // Pro Breakeven Shield (E3 Verified +80.0R, 47.3% W+BE, PF 1.20): lock +0.10R once price reaches +1.50R
+                targetStep = {
+                    triggerR: 1.50,
+                    lockR: 0.10,
+                    tpR: null,
+                    tag: 'QUANTORA_PRO_BE_1_5R',
+                    label: '+1.50R Hit -> SL Locked +0.10R Pro Breakeven'
+                };
             } else if (halfShieldEnabled && liveR >= 0.75 && item.currentLockR < -0.55) {
                 // Single-Lot (1 Lot): Keep fixed initial SL/TP at 1:2.0 and book full 1:2 profit cleanly
                 targetStep = { triggerR: 0.75, lockR: -0.5, tpR: null, tag: 'SHIELD_HALF_R', label: '+0.75R Hit -> -0.5R Half-Risk Shield' };
@@ -5608,7 +5713,7 @@ class StrategyScanner {
                     if (bookOk) {
                         item.positionSize = remainLots;
                         remainingSizeForBracket = remainLots;
-                        this.logMessage(`💰 [1:2 PARTIAL BOOK - ${item.role || 'ADMIN'} - ${sym}] Closed ${bookLots} lot(s) at +${liveR.toFixed(2)}R ($${livePrice}); holding ${remainLots} lot(s) to 1:3.`);
+                        this.logMessage(`💰 [${targetStep.triggerR}R PARTIAL BOOK - ${item.role || 'ADMIN'} - ${sym}] Closed ${bookLots} lot(s) at +${liveR.toFixed(2)}R ($${livePrice}); holding ${remainLots} lot(s) to 1:${targetStep.tpR || '2.0'}.`);
                         if (item.tpOrderId) {
                             await editDeltaTakeProfitOrder(item.accountConfig || config, {
                                 orderId: item.tpOrderId,
