@@ -45,10 +45,7 @@ function normalizeStrategyId(raw) {
     if (clean === 'QUANTORA_MATH_1H_15M' || clean === 'MATH_1H_15M_C13') {
         return 'QUANTORA_MATH_1H_15M';
     }
-    if (clean === 'QUANTORA_SD_MQL5_15M' || clean === 'SD_MQL5_15M') {
-        return 'QUANTORA_SD_MQL5_15M';
-    }
-    return 'QUANTORA_ICT_SHARK_15M';
+    return 'QUANTORA_4H_15M_5M_FVG';
 }
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
@@ -91,7 +88,7 @@ function loadConfig() {
         risk: {
             max_daily_trades: 'unlimited',
             default_rrr: 2,
-            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'QUANTORA_ICT_SHARK_15M'),
+            active_strategy: normalizeStrategyId(process.env.ACTIVE_STRATEGY || 'QUANTORA_4H_15M_5M_FVG'),
             capital_risk_percent: process.env.CAPITAL_RISK_PERCENT ? parseFloat(process.env.CAPITAL_RISK_PERCENT) : 2.0,
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
             half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',
@@ -201,7 +198,7 @@ async function loadRuntimeDeltaKeysFromDb() {
                             ...parsedPolicy,
                             policyVersion: 3,
                             dead_zone_enabled: isV3Policy ? (parsedPolicy.dead_zone_enabled === true) : false,
-                            active_strategy: 'QUANTORA_ICT_SHARK_15M'
+                            active_strategy: normalizeStrategyId(parsedPolicy.active_strategy)
                         };
                         console.log(`[Delta Bridge] Loaded persistent Strategy & Risk Policy (${runtimePolicyOverride.active_strategy} | deadZone=${runtimePolicyOverride.dead_zone_enabled}) from Postgres.`);
                     }
