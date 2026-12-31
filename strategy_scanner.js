@@ -5876,6 +5876,48 @@ class StrategyScanner {
         this.logMessage(`🧹 [HISTORY RESET] Tracking trades & win rate cleanly from ${this.statsStartIso}`);
     }
 
+    deleteUnexecutedLogs({ mode = '', id = '', symbol = '', createdAt = '' } = {}) {
+        const cleanMode = String(mode || '').trim().toUpperCase();
+        const cleanId = String(id || '').trim();
+        const cleanSym = String(symbol || '').trim().toUpperCase();
+        const targetMs = createdAt ? new Date(createdAt).getTime() : NaN;
+
+        const isUnexecuted = (r) => {
+            const st = String(r?.status || '').toUpperCase();
+            return st === 'BLOCKED_MARGIN' || st === 'REJECTED';
+        };
+        const isMargin = (r) => {
+            const st = String(r?.status || '').toUpperCase();
+            const rsn = String(r?.rejectReason || r?.errorMessage || r?.reason || '').toUpperCase();
+            return st === 'BLOCKED_MARGIN' || rsn.includes('MARGIN') || rsn.includes('LIQUIDATION');
+        };
+        const shouldRemove = (r) => {
+            if (!isUnexecuted(r)) return false;
+            if (cleanMode === 'MARGIN') return isMargin(r);
+            if (cleanMode === 'OTHER') return String(r?.status || '').toUpperCase() === 'REJECTED' && !isMargin(r);
+            if (cleanMode === 'ALL') return true;
+            if (cleanId && !cleanId.startsWith('sh_') && String(r?.id || '') === cleanId) return true;
+            if (cleanSym && Number.isFinite(targetMs)) {
+                const rSym = String(r?.symbol || '').toUpperCase();
+                const rMs = new Date(r?.time || r?.createdAt || 0).getTime();
+                if (rSym === cleanSym && Number.isFinite(rMs) && Math.abs(rMs - targetMs) <= 90000) return true;
+            }
+            return false;
+        };
+
+        const beforeAudit = this.executionAuditLogs.length;
+        const beforeShadow = this.shadowSignals.length;
+        this.executionAuditLogs = this.executionAuditLogs.filter(r => !shouldRemove(r));
+        this.shadowSignals = this.shadowSignals.filter(r => !shouldRemove(r));
+        const removedAudit = beforeAudit - this.executionAuditLogs.length;
+        const removedShadow = beforeShadow - this.shadowSignals.length;
+
+        if (this.latestStatus?.lastSignal && shouldRemove(this.latestStatus.lastSignal)) {
+            this.latestStatus.lastSignal = null;
+        }
+        return { removedAudit, removedShadow };
+    }
+
     async loadExecutionAuditLogs() {
         try {
             const rows = await getRecentExecutionAuditFromDb(150, this.statsStartIso);

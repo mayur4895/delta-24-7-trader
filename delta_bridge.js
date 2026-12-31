@@ -2697,6 +2697,31 @@ function startServer() {
             return;
         }
 
+        // Purge deleted Margin-Blocked / Rejected logs from in-memory scanner & shadow arrays
+        if (req.method === 'POST' && cleanPath === '/api/delete-execution-logs') {
+            const liveConf = loadConfig();
+            if (!isAuthorized(req, liveConf, true)) {
+                res.writeHead(403, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, error: 'Admin PIN required.' }));
+            }
+            let body = '';
+            req.on('data', chunk => body += chunk);
+            req.on('end', () => {
+                try {
+                    const parsed = JSON.parse(body || '{}');
+                    const memRes = activeScanner && typeof activeScanner.deleteUnexecutedLogs === 'function'
+                        ? activeScanner.deleteUnexecutedLogs(parsed)
+                        : { removedAudit: 0, removedShadow: 0 };
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true, ...memRes }));
+                } catch (e) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: false, error: e.message }));
+                }
+            });
+            return;
+        }
+
         // Multi-Asset Setup Diagnostic Analyzer endpoint (Viewer & Admin)
         if (req.method === 'GET' && (cleanPath === '/api/analyze' || cleanPath.startsWith('/api/analyze/'))) {
             const targetSymbol = (cleanPath.replace('/api/analyze/', '').replace('/api/analyze', '') || urlObj.searchParams.get('symbol') || 'XRPUSD').toUpperCase();
