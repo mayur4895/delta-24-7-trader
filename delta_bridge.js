@@ -45,6 +45,9 @@ function normalizeStrategyId(raw) {
     if (clean === 'QUANTORA_MATH_1H_15M' || clean === 'MATH_1H_15M_C13') {
         return 'QUANTORA_MATH_1H_15M';
     }
+    if (clean === 'QUANTORA_SD_MQL5_15M' || clean === 'SD_MQL5_15M') {
+        return 'QUANTORA_SD_MQL5_15M';
+    }
     return 'QUANTORA_ICT_SHARK_15M';
 }
 

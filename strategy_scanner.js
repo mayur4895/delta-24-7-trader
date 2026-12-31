@@ -3850,6 +3850,344 @@ class StrategyScanner {
     }
 
     /**
+     * Strategy #3: QUANTORA_SD_MQL5_15M (MQL5 Supply & Demand Normal 1:3 Strategy - S8 Tuned)
+     * 1. Zones: Origin + 1.5x ATR Displacement (1..6 bars) + FVG + BOS + Flip zone detection
+     * 2. Structure: (3,3) Swing High/Low alignment
+     * 3. Execution: London/NY Session (08:00-21:00 UTC), Fresh Only, Falling-Knife Guard (1.8x ATR), ENTRY_NORMAL, SL buffer >= 0.40%, 1:3.0 TP w/ OppZone cap (>= 1:2.0)
+     */
+    async analyzeSupplyDemandMql5(targetSymbol = this.symbol) {
+        const activeStrategyId = 'QUANTORA_SD_MQL5_15M';
+        const normSym = String(targetSymbol || '').toUpperCase();
+        const candles15m = await this.fetchDeltaCandles(targetSymbol, '15', 7);
+        if (!Array.isArray(candles15m) || candles15m.length < 180) {
+            return {
+                symbol: targetSymbol,
+                error: 'INSUFFICIENT_DATA',
+                message: `Need 180+ 15M candles for MQL5 Supply & Demand Strategy; got ${candles15m?.length || 0}`
+            };
+        }
+
+        this.reconcileShadowSignalsWithCandles(targetSymbol, candles15m);
+
+        const closedIdx = candles15m.length - 2;
+        const b = candles15m[closedIdx];
+        const liveCandle = candles15m[candles15m.length - 1];
+        const wsTickPrice = this.livePrices ? this.livePrices.get(normSym) : null;
+        const currentPrice = (typeof wsTickPrice === 'number' && wsTickPrice > 0) ? wsTickPrice : liveCandle.close;
+        const isForex = isForexAnalysisSymbol(targetSymbol);
+        const spotRef = this.forexSpotPrices ? (this.forexSpotPrices.get(normSym) || null) : null;
+
+        const deadZoneEnabled = loadConfig().risk?.dead_zone_enabled === true;
+        const dIst = new Date(b.time + 19800000);
+        const minsIst = dIst.getUTCHours() * 60 + dIst.getUTCMinutes();
+        const inDeadZone = deadZoneEnabled && minsIst >= 180 && minsIst < 330;
+
+        const hrUtc = new Date(b.time).getUTCHours();
+        const inSession = hrUtc >= 8 && hrUtc < 21;
+
+        const atrs = this.computeATR(candles15m, 14);
+        const currentAtr = atrs[closedIdx] || Math.max(1e-6, b.high - b.low);
+
+        const allSwings = [];
+        for (let s = 3; s <= closedIdx - 3; s++) {
+            const hS = candles15m[s].high;
+            const lS = candles15m[s].low;
+            let isH = true;
+            let isL = true;
+            for (let k = 1; k <= 3; k++) {
+                if (candles15m[s - k].high >= hS) isH = false;
+                if (candles15m[s - k].low <= lS) isL = false;
+                if (candles15m[s + k].high > hS) isH = false;
+                if (candles15m[s + k].low < lS) isL = false;
+            }
+            if (isH) allSwings.push({ idx: s, confirmedAt: s + 3, time: candles15m[s].time, price: hS, isHigh: true });
+            if (isL) allSwings.push({ idx: s, confirmedAt: s + 3, time: candles15m[s].time, price: lS, isHigh: false });
+        }
+        allSwings.sort((a, b2) => a.confirmedAt - b2.confirmedAt || a.idx - b2.idx);
+
+        let swPtr = 0;
+        const visibleSwings = [];
+        const zones = [];
+        let nextZoneId = 1;
+        let currentTrend = 'NEUTRAL';
+
+        const hasFvgInLeg = (originIdx, endIdx, isDemand) => {
+            for (let i = endIdx; i >= originIdx + 2; i--) {
+                if (isDemand && candles15m[i].low > candles15m[i - 2].high) return true;
+                if (!isDemand && candles15m[i].high < candles15m[i - 2].low) return true;
+            }
+            return false;
+        };
+
+        for (let i = 40; i <= closedIdx; i++) {
+            while (swPtr < allSwings.length && allSwings[swPtr].confirmedAt <= i) {
+                visibleSwings.push(allSwings[swPtr++]);
+                if (visibleSwings.length > 60) visibleSwings.shift();
+            }
+
+            let lastSH = 0, prevSH = 0, lastSL = 0, prevSL = 0, shC = 0, slC = 0;
+            for (let k = visibleSwings.length - 1; k >= 0; k--) {
+                const sw = visibleSwings[k];
+                if (sw.isHigh && shC < 2) {
+                    if (shC === 0) lastSH = sw.price; else prevSH = sw.price;
+                    shC++;
+                } else if (!sw.isHigh && slC < 2) {
+                    if (slC === 0) lastSL = sw.price; else prevSL = sw.price;
+                    slC++;
+                }
+                if (shC === 2 && slC === 2) break;
+            }
+            currentTrend = (shC === 2 && slC === 2)
+                ? ((lastSH > prevSH && lastSL > prevSL) ? 'BULLISH' : (lastSH < prevSH && lastSL < prevSL) ? 'BEARISH' : 'NEUTRAL')
+                : 'NEUTRAL';
+
+            const bar = candles15m[i];
+            const atr = atrs[i] || currentAtr;
+
+            for (const z of zones) {
+                if (!z.isValid || (i - z.originIdx) <= 2) continue;
+                if (z.isDemand) {
+                    if (bar.close < z.bottom) { z.isValid = false; continue; }
+                    if (bar.low <= z.top && bar.high >= z.bottom) {
+                        z.hasTapped = true;
+                        z.touches++;
+                        if (z.touches > 1) z.isFresh = false;
+                    }
+                } else {
+                    if (bar.close > z.top) { z.isValid = false; continue; }
+                    if (bar.high >= z.bottom && bar.low <= z.top) {
+                        z.hasTapped = true;
+                        z.touches++;
+                        if (z.touches > 1) z.isFresh = false;
+                    }
+                }
+            }
+
+            for (let legLen = 1; legLen <= 6; legLen++) {
+                const oIdx = i - legLen;
+                if (oIdx < 20) continue;
+                const orig = candles15m[oIdx];
+                if (orig.close === orig.open) continue;
+                const isDemand = orig.close < orig.open;
+                if (zones.some(z => z.originTime === orig.time && z.isDemand === isDemand)) continue;
+
+                const oAtr = atrs[oIdx] || atr;
+                let largeCount = 0;
+                for (let s = oIdx + 1; s <= i; s++) {
+                    const cb = candles15m[s];
+                    const body = Math.abs(cb.close - cb.open);
+                    const dirOk = isDemand ? (cb.close > cb.open) : (cb.close < cb.open);
+                    if (dirOk && body >= oAtr * 1.5) largeCount++;
+                }
+                if (largeCount < 1 || !hasFvgInLeg(oIdx, i, isDemand)) continue;
+
+                let refLvl = null;
+                for (let k = visibleSwings.length - 1; k >= 0; k--) {
+                    if (visibleSwings[k].time >= orig.time) continue;
+                    if (isDemand && visibleSwings[k].isHigh) { refLvl = visibleSwings[k].price; break; }
+                    if (!isDemand && !visibleSwings[k].isHigh) { refLvl = visibleSwings[k].price; break; }
+                }
+                if (refLvl === null) {
+                    refLvl = isDemand ? candles15m[oIdx - 1].high : candles15m[oIdx - 1].low;
+                    for (let k = 2; k <= 15 && oIdx - k >= 0; k++) {
+                        refLvl = isDemand ? Math.max(refLvl, candles15m[oIdx - k].high) : Math.min(refLvl, candles15m[oIdx - k].low);
+                    }
+                }
+                let bosOk = false;
+                for (let s = oIdx + 1; s <= i; s++) {
+                    if ((isDemand && candles15m[s].close > refLvl) || (!isDemand && candles15m[s].close < refLvl)) {
+                        bosOk = true;
+                        break;
+                    }
+                }
+                if (!bosOk) continue;
+
+                const isFlip = zones.some(z => !z.isValid && z.isDemand !== isDemand && orig.high >= z.bottom && orig.low <= z.top);
+                if (zones.length >= 30) {
+                    const inv = zones.findIndex(z => !z.isValid);
+                    zones.splice(inv >= 0 ? inv : 0, 1);
+                }
+                zones.push({
+                    id: nextZoneId++,
+                    isDemand,
+                    originIdx: oIdx,
+                    originTime: orig.time,
+                    top: orig.high,
+                    bottom: orig.low,
+                    isValid: true,
+                    isFresh: true,
+                    isFlip,
+                    hasTapped: false,
+                    touches: 0
+                });
+                break;
+            }
+        }
+
+        let setupStatus = inDeadZone
+            ? 'WAIT_DEAD_ZONE'
+            : !inSession
+                ? 'WAIT_SESSION_WINDOW'
+                : currentTrend === 'NEUTRAL'
+                    ? 'WAIT_MARKET_STRUCTURE'
+                    : 'SCANNING_SD_ZONES';
+        let setupStatusLabel = inDeadZone
+            ? '⏸️ DEAD-ZONE PAUSED (03:00–05:30 IST)'
+            : !inSession
+                ? '🕒 OUTSIDE LONDON/NY SESSION (08:00–21:00 UTC)'
+                : currentTrend === 'NEUTRAL'
+                    ? '⏳ 15M MARKET STRUCTURE NEUTRAL (Awaiting (3,3) HH+HL or LH+LL)'
+                    : `📦 SCANNING MQL5 S&D ZONES (${currentTrend} STRUCTURE)`;
+        let targetZone = null;
+
+        const buildMql5Trade = (z, entryPrice, status, label) => {
+            const slBuf = Math.max(currentAtr * 0.25, entryPrice * 0.004);
+            const slVal = parseFloat((z.isDemand ? (z.bottom - slBuf) : (z.top + slBuf)).toFixed(4));
+            const risk = Math.abs(entryPrice - slVal);
+            if (!(risk > 0) || (risk / entryPrice) < 0.002 || (risk / entryPrice) > 0.03) return;
+
+            let tpRaw = z.isDemand ? (entryPrice + risk * 3.0) : (entryPrice - risk * 3.0);
+            let opp = 0;
+            for (const oz of zones) {
+                if (!oz.isValid) continue;
+                if (z.isDemand && !oz.isDemand && oz.bottom > entryPrice && (opp === 0 || oz.bottom < opp)) opp = oz.bottom;
+                if (!z.isDemand && oz.isDemand && oz.top < entryPrice && (opp === 0 || oz.top > opp)) opp = oz.top;
+            }
+            if (opp > 0) {
+                if (z.isDemand && opp > entryPrice && opp < tpRaw) tpRaw = opp - currentAtr * 0.1;
+                if (!z.isDemand && opp < entryPrice && opp > tpRaw) tpRaw = opp + currentAtr * 0.1;
+            }
+            const actualRR = Math.abs(tpRaw - entryPrice) / risk;
+            if (actualRR < 2.0) return;
+
+            const tpVal = parseFloat(tpRaw.toFixed(4));
+            const distUsd = parseFloat((entryPrice - currentPrice).toFixed(4));
+            const distPct = parseFloat(((distUsd / Math.max(1e-8, currentPrice)) * 100).toFixed(2));
+            setupStatus = status;
+            setupStatusLabel = label;
+            targetZone = {
+                type: status === 'READY_FOR_EXECUTION' ? 'SD_MQL5_NORMAL' : 'SD_MQL5_WATCH',
+                internalStrategy: 'SD_MQL5_NORMAL',
+                internalStrategyName: z.isFlip ? 'MQL5 S&D Flip Zone (Normal)' : 'MQL5 Supply & Demand (Normal)',
+                side: z.isDemand ? 'BUY' : 'SELL',
+                top: parseFloat(z.top.toFixed(4)),
+                bottom: parseFloat(z.bottom.toFixed(4)),
+                strategyTag: activeStrategyId,
+                tradeCategory: '🎯 INTRADAY • MQL5 Supply & Demand',
+                expectedDuration: '~2 to 10 Hours',
+                timeframe: '15M',
+                entryLimit: parseFloat(entryPrice.toFixed(4)),
+                sl: slVal,
+                tp: tpVal,
+                riskDist: parseFloat(risk.toFixed(4)),
+                rewardDist: parseFloat(Math.abs(tpVal - entryPrice).toFixed(4)),
+                riskPct: parseFloat(((risk / entryPrice) * 100).toFixed(2)),
+                rr: parseFloat(actualRR.toFixed(2)),
+                rrr: `1:${actualRR.toFixed(1)}`,
+                isFlip: z.isFlip,
+                isFresh: z.isFresh,
+                time: z.originTime,
+                createdIdx: z.originIdx,
+                distanceUsd: distUsd,
+                distancePct: distPct
+            };
+        };
+
+        if (!inDeadZone && inSession && currentTrend !== 'NEUTRAL') {
+            const barBody = Math.abs(b.close - b.open);
+            const cands = zones.filter(z => {
+                if (!z.isValid || !z.isFresh || !z.hasTapped) return false;
+                if ((z.isDemand && currentTrend !== 'BULLISH') || (!z.isDemand && currentTrend !== 'BEARISH')) return false;
+                const knife = z.isDemand ? (b.close < b.open && barBody >= currentAtr * 1.8) : (b.close > b.open && barBody >= currentAtr * 1.8);
+                if (knife) return false;
+                return z.isDemand ? (b.close > z.top && b.close > b.open) : (b.close < z.bottom && b.close < b.open);
+            });
+
+            if (cands.length > 0) {
+                let best = cands[cands.length - 1];
+                for (const z of cands) {
+                    if (z.isFlip && !best.isFlip) best = z;
+                }
+                buildMql5Trade(
+                    best,
+                    b.close,
+                    'READY_FOR_EXECUTION',
+                    `${best.isDemand ? '🟢' : '🔴'} READY — MQL5 S&D NORMAL ${best.isDemand ? 'DEMAND' : 'SUPPLY'}${best.isFlip ? ' FLIP' : ''}`
+                );
+            }
+
+            if (!targetZone) {
+                const freshAligned = [...zones].reverse().find(z =>
+                    z.isValid && z.isFresh &&
+                    ((z.isDemand && currentTrend === 'BULLISH') || (!z.isDemand && currentTrend === 'BEARISH'))
+                );
+                if (freshAligned) {
+                    const refEntry = freshAligned.isDemand ? freshAligned.top : freshAligned.bottom;
+                    buildMql5Trade(
+                        freshAligned,
+                        refEntry,
+                        'WATCHING_QUANTORA_SETUP',
+                        `👀 WATCHING FRESH MQL5 ${freshAligned.isDemand ? 'DEMAND' : 'SUPPLY'} ZONE ($${refEntry.toFixed(4)})`
+                    );
+                }
+            }
+        }
+
+        const validCount = zones.filter(z => z.isValid && z.isFresh).length;
+        const simpleExplanation = inDeadZone
+            ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
+            : !inSession
+                ? 'Outside London/NY Session (08:00-21:00 UTC / 13:30-02:30 IST).'
+                : (targetZone && setupStatus === 'READY_FOR_EXECUTION')
+                    ? `MQL5 S&D (${targetZone.side}): Structure ${currentTrend} | 1.5x ATR Disp + FVG + BOS | Normal Close Outside | ${targetZone.rrr} TP.`
+                    : `MQL5 S&D (${currentTrend} | London/NY): ${validCount} Fresh Valid Zones (1.5x ATR + FVG + BOS).`;
+
+        const payload15M = {
+            symbol: targetSymbol,
+            activeStrategy: activeStrategyId,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            timeframe: '15M',
+            resolution: '15',
+            livePrice: currentPrice,
+            liveCandleOpen: liveCandle.open,
+            candleClose: b.close,
+            candleTime: new Date(b.time).toISOString(),
+            trend: currentTrend,
+            trendConfluence: currentTrend === 'BULLISH' ? 'BUY_ONLY' : (currentTrend === 'BEARISH' ? 'SELL_ONLY' : 'WAIT_ALIGNMENT'),
+            ema4h: parseFloat(b.close.toFixed(4)),
+            ema200: parseFloat(b.close.toFixed(4)),
+            atr14: parseFloat(currentAtr.toFixed(4)),
+            setupBuilt: setupStatus === 'READY_FOR_EXECUTION',
+            setupStatus,
+            setupStatusLabel,
+            targetZone,
+            tradeCategory: '🎯 INTRADAY',
+            expectedDuration: '~2 to 10 Hours',
+            simpleExplanation,
+            analysisTime: new Date().toISOString()
+        };
+
+        return {
+            symbol: targetSymbol,
+            activeStrategy: activeStrategyId,
+            isAlertOnly: isForex,
+            feedSource: isForex ? 'OANDA' : 'Delta Exchange India',
+            spotReferencePrice: spotRef,
+            livePrice: currentPrice,
+            trend: currentTrend,
+            macro4hTrend: currentTrend,
+            trend1h: currentTrend,
+            scalp15m: payload15M,
+            intraday1h: payload15M,
+            swing4h: null,
+            bestSetup: payload15M,
+            analysisTime: new Date().toISOString()
+        };
+    }
+
+    /**
      * Multi-Timeframe Quantora Strategy Dispatcher
      */
     async analyzeMultiTimeframe(targetSymbol = this.symbol, strategyOverride = null) {
@@ -3857,6 +4195,9 @@ class StrategyScanner {
             const selected = normalizeStrategyId(strategyOverride || loadConfig().risk?.active_strategy);
             if (selected === 'QUANTORA_MATH_1H_15M') {
                 return await this.analyzePureMath1h15m(targetSymbol);
+            }
+            if (selected === 'QUANTORA_SD_MQL5_15M') {
+                return await this.analyzeSupplyDemandMql5(targetSymbol);
             }
             return await this.analyzeQuantoraLiqImbMultiTimeframe(targetSymbol, selected);
         } catch(err) {
@@ -3889,7 +4230,7 @@ class StrategyScanner {
             const dynamicTpEnabled = liveConf.risk?.dynamic_tp_extension === true;
             const maxTrackLockR = dynamicTpEnabled
                 ? 4.55
-                : (activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
+                : (activeStrategy === 'QUANTORA_ICT_SHARK_15M' || activeStrategy === 'QUANTORA_MATH_1H_15M' || activeStrategy === 'QUANTORA_SD_MQL5_15M' || activeStrategy === 'QUANTORA_LIQ_IMB_15M' || activeStrategy === 'QUANTORA_IMBALANCE_15M')
                     ? 3.95
                     : (multiStepEnabled ? 1.65 : (halfShieldEnabled ? -0.45 : -999));
             const newMap = new Map();
