@@ -4705,7 +4705,7 @@ class StrategyScanner {
                     const mid = candles15m[m - 1];
                     const orig = candles15m[m - 2];
                     const mb = Math.abs(mid.close - mid.open);
-                    if (mid.close > mid.open && mb >= med * 1.2) hasStrongDisp = true;
+                    if (mid.close > mid.open && mb >= med * 1.0) hasStrongDisp = true;
                     if (cm.low > orig.high && (cm.low - orig.high) >= med * 0.12 && mid.close > mid.open && mb >= med * 1.0) {
                         const fvgBot = orig.high;
                         const fvgTop = cm.low;
@@ -4752,7 +4752,7 @@ class StrategyScanner {
                     const mid = candles15m[m - 1];
                     const orig = candles15m[m - 2];
                     const mb = Math.abs(mid.close - mid.open);
-                    if (mid.close < mid.open && mb >= med * 1.2) hasStrongDisp = true;
+                    if (mid.close < mid.open && mb >= med * 1.0) hasStrongDisp = true;
                     if (cm.high < orig.low && (orig.low - cm.high) >= med * 0.12 && mid.close < mid.open && mb >= med * 1.0) {
                         const fvgTop = orig.low;
                         const fvgBot = cm.high;
@@ -4788,7 +4788,7 @@ class StrategyScanner {
 
             for (const z of zones) {
                 if (z.mitigated || idx <= z.createdIdx) continue;
-                if (idx - z.createdIdx > 64) {
+                if (idx - z.createdIdx > 96) {
                     z.mitigated = true;
                     continue;
                 }
@@ -4838,7 +4838,7 @@ class StrategyScanner {
                 strategyTag: activeStrategyId,
                 internalStrategyName: `SMC Sweep → ${z.entryModeLabel}`,
                 tradeCategory: '🎯 INTRADAY • SMC Sweep→OB+FVG',
-                expectedDuration: '~2 to 16 Hours',
+                expectedDuration: '~2 to 24 Hours',
                 timeframe: '15M',
                 side: z.side,
                 top: parseFloat(z.obTop.toFixed(4)),
@@ -4860,18 +4860,21 @@ class StrategyScanner {
             };
         };
 
-        if (!inDeadZone && strict4hTrend !== 'NEUTRAL') {
+        const allowBuy = strict4hTrend !== 'BEARISH';
+        const allowSell = strict4hTrend !== 'BULLISH';
+
+        if (!inDeadZone) {
             for (let zi = zones.length - 1; zi >= 0; zi--) {
                 const z = zones[zi];
-                if (z.mitigated || (closed15Idx - z.createdIdx) > 64) continue;
+                if (z.mitigated || (closed15Idx - z.createdIdx) > 96) continue;
                 const liveLowHit = Math.min(live15.low, currentPrice) <= z.entryPrice && live15.low >= z.slAnchor && currentPrice >= z.slAnchor;
                 const liveHighHit = Math.max(live15.high, currentPrice) >= z.entryPrice && live15.high <= z.slAnchor && currentPrice <= z.slAnchor;
-                if (z.side === 'BUY' && strict4hTrend === 'BULLISH' && (z.tappedOnClosedBar || liveLowHit)) {
+                if (z.side === 'BUY' && allowBuy && (z.tappedOnClosedBar || liveLowHit)) {
                     if (!z.tappedOnClosedBar) z.touchExtreme = Math.min(live15.low, currentPrice);
                     buildSmcTrade(z, 'READY_FOR_EXECUTION', `🟢 READY — SMC SWEEP → ${z.entryModeLabel.toUpperCase()} LONG`);
                     break;
                 }
-                if (z.side === 'SELL' && strict4hTrend === 'BEARISH' && (z.tappedOnClosedBar || liveHighHit)) {
+                if (z.side === 'SELL' && allowSell && (z.tappedOnClosedBar || liveHighHit)) {
                     if (!z.tappedOnClosedBar) z.touchExtreme = Math.max(live15.high, currentPrice);
                     buildSmcTrade(z, 'READY_FOR_EXECUTION', `🔴 READY — SMC SWEEP → ${z.entryModeLabel.toUpperCase()} SHORT`);
                     break;
@@ -4881,9 +4884,9 @@ class StrategyScanner {
             if (!targetZone) {
                 const watchZ = [...zones].reverse().find(z =>
                     !z.mitigated &&
-                    (closed15Idx - z.createdIdx) <= 64 &&
-                    ((z.side === 'BUY' && strict4hTrend === 'BULLISH' && currentPrice >= z.slAnchor) ||
-                     (z.side === 'SELL' && strict4hTrend === 'BEARISH' && currentPrice <= z.slAnchor))
+                    (closed15Idx - z.createdIdx) <= 96 &&
+                    ((z.side === 'BUY' && allowBuy && currentPrice >= z.slAnchor) ||
+                     (z.side === 'SELL' && allowSell && currentPrice <= z.slAnchor))
                 );
                 if (watchZ) {
                     buildSmcTrade(watchZ, 'WATCHING_QUANTORA_SETUP', `👀 WATCHING ${watchZ.entryModeLabel.toUpperCase()} ($${watchZ.entryPrice.toFixed(4)})`);
@@ -4891,13 +4894,13 @@ class StrategyScanner {
             }
         }
 
-        const activeBull = zones.filter(z => !z.mitigated && (closed15Idx - z.createdIdx) <= 64 && z.side === 'BUY').length;
-        const activeBear = zones.filter(z => !z.mitigated && (closed15Idx - z.createdIdx) <= 64 && z.side === 'SELL').length;
+        const activeBull = zones.filter(z => !z.mitigated && (closed15Idx - z.createdIdx) <= 96 && z.side === 'BUY').length;
+        const activeBear = zones.filter(z => !z.mitigated && (closed15Idx - z.createdIdx) <= 96 && z.side === 'SELL').length;
         const simpleExplanation = inDeadZone
             ? 'Dead-zone pause (03:00-05:30 IST). Waiting for liquid session.'
             : (targetZone && setupStatus === 'READY_FOR_EXECUTION')
-                ? `SMC Sweep→OB+FVG (${targetZone.side}): 4H ${strict4hTrend} | 15M Sweep → ${targetZone.internalStrategyName} @ $${targetZone.entryLimit} | 0 Indicators | Fixed 2R.`
-                : `SMC Sweep→OB+FVG (4H ${strict4hTrend} | 0 Indicators): ${activeBull} Bull & ${activeBear} Bear OB/FVG zones active (16h window).`;
+                ? `SMC Sweep→OB+FVG (${targetZone.side}): 4H ${strict4hTrend} (Non-Opposing) | 15M Sweep → ${targetZone.internalStrategyName} @ $${targetZone.entryLimit} | 0 Indicators | Fixed 2R.`
+                : `SMC Sweep→OB+FVG (4H ${strict4hTrend} | 0 Indicators): ${activeBull} Bull & ${activeBear} Bear OB/FVG zones active (24h window).`;
 
         const payload15M = {
             symbol: targetSymbol,
