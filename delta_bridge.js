@@ -20,7 +20,7 @@ const path = require('path');
 const bcrypt = require('bcryptjs');
 
 const { processSignal, checkDailyLimit, loadTradeState, saveTradeState } = require('./signal_filter');
-const { checkNewsLockout } = require('./modules/news_filter');
+const { checkNewsLockout, getGeopoliticalNewsRegime } = require('./modules/news_filter');
 const { fetchCoinGlassIntelligence, evaluateLiquidityConfluence } = require('./modules/coinglass_extractor');
 const { 
     initWhatsApp,
@@ -42,17 +42,10 @@ let runtimePolicyOverride = null; // Synced Active Strategy & Risk Policy persis
 let cachedOutboundIp = null;
 
 function normalizeStrategyId(raw) {
-    const clean = String(raw || '').trim().toUpperCase();
-    if (clean === 'QUANTORA_PRO_52_DAILY2' || clean === 'PRO_52_DAILY2' || clean === 'PRO_O4' || clean === 'HIGH_WIN_DAILY2') {
-        return 'QUANTORA_PRO_52_DAILY2';
-    }
-    if (clean === 'QUANTORA_PRO_SNIPER_15M' || clean === 'PRO_SNIPER_15M' || clean === 'PRO_5') {
-        return 'QUANTORA_PRO_SNIPER_15M';
-    }
-    if (clean === 'QUANTORA_DLE_4H_1H_15M' || clean === 'DLE_4H_1H_15M') {
-        return 'QUANTORA_DLE_4H_1H_15M';
-    }
-    return 'QUANTORA_SMC_OB_FVG_15M';
+    // Single Unified Master Strategy (6M -> 3M -> 1W -> 1D -> 4H -> 1H -> 15M Top-Down S&D + War/Macro News Guard)
+    // All legacy IDs seamlessly map here so existing DB configs continue working without migration.
+    void raw;
+    return 'QUANTORA_TOPDOWN_SD_15M';
 }
 
 // Default bcrypt hashes (Strictly zero plaintext passwords in code)
@@ -100,7 +93,8 @@ function loadConfig() {
             multi_step_trailing: process.env.MULTI_STEP_TRAILING !== 'false',
             half_risk_shield: process.env.HALF_RISK_SHIELD === 'true',
             dynamic_tp_extension: process.env.DYNAMIC_TP_EXTENSION === 'true',
-            dead_zone_enabled: process.env.DEAD_ZONE_ENABLED === 'true'
+            dead_zone_enabled: process.env.DEAD_ZONE_ENABLED === 'true',
+            war_news_guard_enabled: process.env.WAR_NEWS_GUARD_ENABLED !== 'false'
         },
         whatsapp: {
             enabled: true,
@@ -205,6 +199,7 @@ async function loadRuntimeDeltaKeysFromDb() {
                             ...parsedPolicy,
                             policyVersion: 3,
                             dead_zone_enabled: isV3Policy ? (parsedPolicy.dead_zone_enabled === true) : false,
+                            war_news_guard_enabled: isV3Policy ? (parsedPolicy.war_news_guard_enabled !== false) : true,
                             active_strategy: normalizeStrategyId(parsedPolicy.active_strategy)
                         };
                         console.log(`[Delta Bridge] Loaded persistent Strategy & Risk Policy (${runtimePolicyOverride.active_strategy} | deadZone=${runtimePolicyOverride.dead_zone_enabled}) from Postgres.`);
@@ -2256,6 +2251,7 @@ function startServer() {
         // Live Scanner Status endpoint (Viewer & Admin)
         if (req.method === 'GET' && cleanPath === '/api/scanner-status') {
             const status = activeScanner ? activeScanner.getStatus() : { running: false, summary: 'Scanner not running' };
+            status.newsRegime = await getGeopoliticalNewsRegime().catch(() => null);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify(status, null, 2));
         }
@@ -2330,6 +2326,9 @@ function startServer() {
                     if (patch.deadZoneEnabled !== undefined) {
                         fileConf.risk.dead_zone_enabled = Boolean(patch.deadZoneEnabled);
                     }
+                    if (patch.warNewsGuardEnabled !== undefined) {
+                        fileConf.risk.war_news_guard_enabled = Boolean(patch.warNewsGuardEnabled);
+                    }
                     if (patch.activeStrategy !== undefined) {
                         fileConf.risk.active_strategy = normalizeStrategyId(patch.activeStrategy);
                     } else {
@@ -2357,7 +2356,7 @@ function startServer() {
                     if (
                         activeScanner &&
                         typeof activeScanner.onStrategyChanged === 'function' &&
-                        (fileConf.risk.active_strategy !== prevStrategy || patch.deadZoneEnabled !== undefined)
+                        (fileConf.risk.active_strategy !== prevStrategy || patch.deadZoneEnabled !== undefined || patch.warNewsGuardEnabled !== undefined)
                     ) {
                         activeScanner.onStrategyChanged(fileConf.risk.active_strategy);
                     }

@@ -124,9 +124,143 @@ async function checkNewsLockout(
     };
 }
 
+const RSS_GEO_CACHE_FILE = path.join(__dirname, 'geo_news_cache.json');
+const GEO_CACHE_TTL_MS = 10 * 60 * 1000;
+let memGeoCache = null;
+
+const WAR_KEYWORDS = [
+    'war ', 'wars ', 'missile', 'airstrike', 'air strike', 'invasion', 'retaliat',
+    'nuclear', 'strait of hormuz', 'military strike', 'drone strike', 'bombing',
+    'escalat', 'ceasefire collapse', 'middle east conflict', 'red sea', 'troops deploy',
+    'emergency sanctions', 'israel', 'iran', 'ukraine', 'russia strike'
+];
+const RELIEF_KEYWORDS = [
+    'ceasefire', 'peace deal', 'peace talks', 'truce agreed', 'rate cut',
+    'etf inflow', 'dovish fed', 'de-escalat', 'deescalat'
+];
+
+function fetchTextUrl(url, timeoutMs = 4500) {
+    return new Promise((resolve) => {
+        const req = https.get(url, { headers: { 'User-Agent': 'Quantora-MacroNews/1.0' } }, (res) => {
+            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                return fetchTextUrl(res.headers.location, timeoutMs).then(resolve);
+            }
+            let body = '';
+            res.on('data', c => body += c);
+            res.on('end', () => resolve(res.statusCode === 200 ? body : ''));
+        });
+        req.on('error', () => resolve(''));
+        req.setTimeout(timeoutMs, () => { req.destroy(); resolve(''); });
+    });
+}
+
+function parseRssItems(xml, sourceName) {
+    const items = [];
+    const blocks = String(xml || '').match(/<item\b[\s\S]*?<\/item>/gi) || [];
+    for (const blk of blocks.slice(0, 25)) {
+        const tMatch = blk.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+        const dMatch = blk.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
+        const title = tMatch ? tMatch[1].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim() : '';
+        const pubMs = dMatch ? new Date(dMatch[1].trim()).getTime() : Date.now();
+        if (title) {
+            items.push({ title, source: sourceName, pubMs: Number.isFinite(pubMs) ? pubMs : Date.now() });
+        }
+    }
+    return items;
+}
+
+async function getGeopoliticalNewsRegime() {
+    const now = Date.now();
+    if (memGeoCache && (now - memGeoCache.ts) < GEO_CACHE_TTL_MS) {
+        return memGeoCache.payload;
+    }
+
+    const [bbcXml, gNewsXml] = await Promise.all([
+        fetchTextUrl('https://feeds.bbci.co.uk/news/world/rss.xml'),
+        fetchTextUrl('https://news.google.com/rss/search?q=(war+OR+missile+OR+conflict+OR+ceasefire+OR+gold+OR+bitcoin+OR+fed)+when:1d&hl=en-US&gl=US&ceid=US:en')
+    ]);
+
+    let items = [
+        ...parseRssItems(bbcXml, 'BBC World'),
+        ...parseRssItems(gNewsXml, 'Google Macro')
+    ];
+
+    if (items.length === 0 && fs.existsSync(RSS_GEO_CACHE_FILE)) {
+        try {
+            const disk = JSON.parse(fs.readFileSync(RSS_GEO_CACHE_FILE, 'utf-8'));
+            if (disk && disk.payload && (now - disk.ts) < 6 * 3600000) return disk.payload;
+        } catch (_) {}
+    }
+
+    const recent12h = items.filter(it => (now - it.pubMs) <= 12 * 3600000);
+    const warMatches = [];
+    const reliefMatches = [];
+
+    for (const it of recent12h) {
+        const low = ` ${it.title.toLowerCase()} `;
+        const isAcute = (now - it.pubMs) <= 6 * 3600000;
+        if (WAR_KEYWORDS.some(k => low.includes(k))) {
+            warMatches.push({ ...it, isAcute, tag: 'WAR' });
+        } else if (RELIEF_KEYWORDS.some(k => low.includes(k))) {
+            reliefMatches.push({ ...it, isAcute, tag: 'RELIEF' });
+        }
+    }
+
+    const acuteWarCount = warMatches.filter(m => m.isAcute).length;
+    let regime = 'NEUTRAL';
+    let label = 'MACRO NORMAL';
+    let goldBias = 'NEUTRAL';
+    let cryptoBias = 'NEUTRAL';
+    let impactNote = 'No acute war escalation detected in 6h headlines. Standard Top-Down S&D execution active.';
+
+    if (acuteWarCount >= 2 || warMatches.length >= 4) {
+        regime = 'WAR_RISK_OFF';
+        label = 'WAR / GEOPOLITICAL RISK-OFF';
+        goldBias = 'SAFE_HAVEN_BULLISH';
+        cryptoBias = 'RISK_OFF_BEARISH';
+        impactNote = `War/conflict risk active (${warMatches.length} recent headlines): Gold/PAXG prioritizes Safe-Haven LONGs (blocks SELL); Crypto restricts risky BUY unless 1D+4H strictly Bullish.`;
+    } else if (reliefMatches.length >= 2 && warMatches.length === 0) {
+        regime = 'DEESCALATION_RISK_ON';
+        label = 'DE-ESCALATION / RISK-ON';
+        goldBias = 'CAUTIOUS_COOLING';
+        cryptoBias = 'RISK_ON_BULLISH';
+        impactNote = `Ceasefire/macro-relief tone (${reliefMatches.length} headlines): Risk-On environment supporting Crypto & clean Top-Down S&D setups.`;
+    }
+
+    const headlines = [...warMatches, ...reliefMatches]
+        .sort((a, b) => b.pubMs - a.pubMs)
+        .slice(0, 6)
+        .map(h => ({
+            title: h.title,
+            source: h.source,
+            pubDateIso: new Date(h.pubMs).toISOString(),
+            tag: h.tag
+        }));
+
+    const payload = {
+        regime,
+        label,
+        goldBias,
+        cryptoBias,
+        matchedCount: warMatches.length + reliefMatches.length,
+        acuteWarCount,
+        impactNote,
+        headlines,
+        fetchedAt: new Date(now).toISOString()
+    };
+
+    memGeoCache = { ts: now, payload };
+    try {
+        fs.writeFileSync(RSS_GEO_CACHE_FILE, JSON.stringify({ ts: now, payload }, null, 2), 'utf-8');
+    } catch (_) {}
+
+    return payload;
+}
+
 module.exports = {
     fetchNewsCalendar,
-    checkNewsLockout
+    checkNewsLockout,
+    getGeopoliticalNewsRegime
 };
 
 if (require.main === module) {
